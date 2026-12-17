@@ -20,7 +20,7 @@ function doGet(e) {
     .evaluate()
     .setTitle('Family Vault — Secure Digital Document Wallet')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1, maximum-scale=5')
-    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.DENY);
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.DEFAULT);
 }
 
 function include(filename) {

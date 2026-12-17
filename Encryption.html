@@ -125,7 +125,7 @@
       .replace(/^FV-/, '')
       .replace(/[^A-Z2-9]/g, '');
 
-    if (cleaned.length < 52) {
+    if (cleaned.length !== 55) {
       throw new Error('Recovery key is incomplete or malformed.');
     }
 
@@ -145,8 +145,8 @@
       }
     }
 
-    if (bytes.length !== 34) {
-      throw new Error('Recovery key length is invalid.');
+    if (bytes.length !== 34 || (bits > 0 && (value & ((1 << bits) - 1)) !== 0)) {
+      throw new Error('Recovery key checksum failed. Please check for typos.');
     }
     var raw = new Uint8Array(bytes.slice(0, 32));
     var c0 = bytes[32];
