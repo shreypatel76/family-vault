@@ -1,0 +1,690 @@
+<script>
+/**
+ * Encryption.html
+ * Genuine browser-side Web Crypto API cryptographic engine for Family Vault.
+ *
+ * Key Hierarchy:
+ * - Member RSA-OAEP-4096 keypair (encrypt/wrapKey, decrypt/unwrapKey, SHA-256).
+ * - Private key wrapped at rest with PBKDF2-HMAC-SHA256 (600,000 iterations) -> AES-256-GCM.
+ * - Private key backup copy wrapped with HKDF-SHA256 derived from 256-bit random Recovery Key.
+ * - Per-document random 256-bit AES-GCM Data Encryption Key (DEK).
+ * - DEK wrapped per authorized member using member's RSA-OAEP public key.
+ * - Binary files packed in FVENC1 envelope with random 96-bit IV and AAD bound to docId|partId|role.
+ *
+ * Never stores plaintext keys, passphrases, or recovery keys in persistent storage.
+ */
+(function (root) {
+  'use strict';
+
+  var PBKDF2_ITERATIONS = 600000;
+  var FVENC_MAGIC = [0x46, 0x56, 0x45, 0x4E, 0x43, 0x31]; // "FVENC1"
+  var FVENC_VERSION = 1;
+  var BASE32_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // Crockford-inspired unambiguous chars (32 chars)
+
+  function getCrypto() {
+    var c = root.crypto || (typeof window !== 'undefined' && window.crypto);
+    if (!c || !c.subtle || !c.getRandomValues) {
+      throw new Error('Web Crypto API (crypto.subtle) is unavailable. A secure HTTPS context is required.');
+    }
+    return c;
+  }
+
+  function bytesToHex(bytes) {
+    var u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    var hex = new Array(u8.length);
+    for (var i = 0; i < u8.length; i++) {
+      hex[i] = (u8[i] < 16 ? '0' : '') + u8[i].toString(16);
+    }
+    return hex.join('');
+  }
+
+  function hexToBytes(hex) {
+    var clean = String(hex || '').replace(/[^a-fA-F0-9]/g, '');
+    if (clean.length % 2 !== 0) throw new Error('Invalid hex input.');
+    var out = new Uint8Array(clean.length / 2);
+    for (var i = 0; i < out.length; i++) {
+      out[i] = parseInt(clean.substr(i * 2, 2), 16);
+    }
+    return out;
+  }
+
+  function bytesToBase64(bytes) {
+    var u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    var chunkSize = 0x8000;
+    var chunks = [];
+    for (var i = 0; i < u8.length; i += chunkSize) {
+      var slice = u8.subarray(i, Math.min(i + chunkSize, u8.length));
+      chunks.push(String.fromCharCode.apply(null, slice));
+    }
+    return btoa(chunks.join(''));
+  }
+
+  function base64ToBytes(b64) {
+    var bin = atob(String(b64 || ''));
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function utf8Encode(str) {
+    return new TextEncoder().encode(String(str || ''));
+  }
+
+  function utf8Decode(bytes) {
+    return new TextDecoder().decode(bytes);
+  }
+
+  function wipeBuffer(buf) {
+    if (!buf) return;
+    if (buf instanceof Uint8Array) {
+      buf.fill(0);
+    } else if (buf instanceof ArrayBuffer) {
+      new Uint8Array(buf).fill(0);
+    }
+  }
+
+  async function sha256Hex(data) {
+    var subtle = getCrypto().subtle;
+    var bytes = typeof data === 'string' ? utf8Encode(data) : (data instanceof Uint8Array ? data : new Uint8Array(data));
+    var hashBuf = await subtle.digest('SHA-256', bytes);
+    return bytesToHex(new Uint8Array(hashBuf));
+  }
+
+  async function formatRecoveryKey(rawBytes) {
+    // 32 bytes (256 bits) + 2-byte SHA-256 checksum -> 34 bytes -> 55 base32 chars grouped as 5-char segments
+    var hashBuf = await getCrypto().subtle.digest('SHA-256', rawBytes);
+    var hashBytes = new Uint8Array(hashBuf);
+    var full = new Uint8Array(rawBytes.length + 2);
+    full.set(rawBytes, 0);
+    full[rawBytes.length] = hashBytes[0];
+    full[rawBytes.length + 1] = hashBytes[1];
+
+    var bits = 0;
+    var value = 0;
+    var chars = '';
+    for (var i = 0; i < full.length; i++) {
+      value = (value << 8) | full[i];
+      bits += 8;
+      while (bits >= 5) {
+        chars += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+        bits -= 5;
+      }
+    }
+    if (bits > 0) {
+      chars += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+    }
+    var groups = chars.match(/.{1,5}/g) || [];
+    return 'FV-' + groups.join('-');
+  }
+
+  async function parseRecoveryKey(formatted) {
+    var cleaned = String(formatted || '')
+      .toUpperCase()
+      .replace(/^FV-/, '')
+      .replace(/[^A-Z2-9]/g, '');
+
+    if (cleaned.length < 52) {
+      throw new Error('Recovery key is incomplete or malformed.');
+    }
+
+    var bits = 0;
+    var value = 0;
+    var bytes = [];
+    for (var i = 0; i < cleaned.length; i++) {
+      var idx = BASE32_ALPHABET.indexOf(cleaned.charAt(i));
+      if (idx === -1) {
+        throw new Error('Recovery key contains invalid character "' + cleaned.charAt(i) + '".');
+      }
+      value = (value << 5) | idx;
+      bits += 5;
+      if (bits >= 8) {
+        bytes.push((value >>> (bits - 8)) & 255);
+        bits -= 8;
+      }
+    }
+
+    if (bytes.length !== 34) {
+      throw new Error('Recovery key length is invalid.');
+    }
+    var raw = new Uint8Array(bytes.slice(0, 32));
+    var c0 = bytes[32];
+    var c1 = bytes[33];
+    var hashBuf = await getCrypto().subtle.digest('SHA-256', raw);
+    var hashBytes = new Uint8Array(hashBuf);
+    if (hashBytes[0] !== c0 || hashBytes[1] !== c1) {
+      throw new Error('Recovery key checksum failed. Please check for typos.');
+    }
+    return raw;
+  }
+
+  async function deriveKekFromPassphrase(passphrase, saltBytes, iterations) {
+    var subtle = getCrypto().subtle;
+    var baseKey = await subtle.importKey(
+      'raw',
+      utf8Encode(passphrase),
+      { name: 'PBKDF2' },
+      false,
+      ['deriveKey']
+    );
+    return subtle.deriveKey(
+      {
+        name: 'PBKDF2',
+        salt: saltBytes,
+        iterations: iterations || PBKDF2_ITERATIONS,
+        hash: 'SHA-256'
+      },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+  }
+
+  async function deriveKekFromRecoveryBytes(rawRecoveryBytes, saltBytes) {
+    var subtle = getCrypto().subtle;
+    var baseKey = await subtle.importKey(
+      'raw',
+      rawRecoveryBytes,
+      { name: 'HKDF' },
+      false,
+      ['deriveKey']
+    );
+    return subtle.deriveKey(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt: saltBytes,
+        info: utf8Encode('FV-RECOVERY-KEY-v1')
+      },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+  }
+
+  async function wrapPkcs8WithPassphrase(pkcs8Buf, passphrase) {
+    var crypto = getCrypto();
+    var salt = crypto.getRandomValues(new Uint8Array(32));
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    var kek = await deriveKekFromPassphrase(passphrase, salt, PBKDF2_ITERATIONS);
+    var ct = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: iv, additionalData: utf8Encode('FV-PRIVKEY-PBKDF2-v1') },
+      kek,
+      pkcs8Buf
+    );
+    return JSON.stringify({
+      v: 1,
+      alg: 'AES-GCM-256',
+      kdf: 'PBKDF2-SHA256',
+      iterations: PBKDF2_ITERATIONS,
+      saltB64: bytesToBase64(salt),
+      ivB64: bytesToBase64(iv),
+      ciphertextB64: bytesToBase64(ct)
+    });
+  }
+
+  async function wrapPkcs8WithRecovery(pkcs8Buf, rawRecoveryBytes) {
+    var crypto = getCrypto();
+    var salt = crypto.getRandomValues(new Uint8Array(32));
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    var kek = await deriveKekFromRecoveryBytes(rawRecoveryBytes, salt);
+    var ct = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: iv, additionalData: utf8Encode('FV-PRIVKEY-RECOVERY-v1') },
+      kek,
+      pkcs8Buf
+    );
+    return JSON.stringify({
+      v: 1,
+      alg: 'AES-GCM-256',
+      kdf: 'HKDF-SHA256',
+      saltB64: bytesToBase64(salt),
+      ivB64: bytesToBase64(iv),
+      ciphertextB64: bytesToBase64(ct)
+    });
+  }
+
+  async function importPublicKeyFromJwk(publicKeyJwkStr) {
+    var jwk = typeof publicKeyJwkStr === 'string' ? JSON.parse(publicKeyJwkStr) : publicKeyJwkStr;
+    return getCrypto().subtle.importKey(
+      'jwk',
+      jwk,
+      { name: 'RSA-OAEP', hash: 'SHA-256' },
+      true,
+      ['encrypt', 'wrapKey']
+    );
+  }
+
+  async function generateMemberKeyBundle(passphrase) {
+    if (!passphrase || String(passphrase).length < 10) {
+      throw new Error('Vault passphrase must be at least 10 characters long.');
+    }
+    var crypto = getCrypto();
+    var subtle = crypto.subtle;
+
+    var keyPair = await subtle.generateKey(
+      {
+        name: 'RSA-OAEP',
+        modulusLength: 4096,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: 'SHA-256'
+      },
+      true,
+      ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey']
+    );
+
+    var exportedPubJwk = await subtle.exportKey('jwk', keyPair.publicKey);
+    var cleanPubJwk = {
+      kty: exportedPubJwk.kty,
+      n: exportedPubJwk.n,
+      e: exportedPubJwk.e,
+      alg: 'RSA-OAEP-256',
+      ext: true,
+      key_ops: ['encrypt', 'wrapKey']
+    };
+
+    var spkiBuf = await subtle.exportKey('spki', keyPair.publicKey);
+    var keyFingerprint = await sha256Hex(spkiBuf);
+
+    var pkcs8Buf = await subtle.exportKey('pkcs8', keyPair.privateKey);
+    var rawRecoveryBytes = crypto.getRandomValues(new Uint8Array(32));
+    var recoveryKeyDisplay = await formatRecoveryKey(rawRecoveryBytes);
+
+    var wrappedPrivateKey;
+    var recoveryWrappedPrivateKey;
+    var runtimePrivateKey;
+
+    try {
+      wrappedPrivateKey = await wrapPkcs8WithPassphrase(pkcs8Buf, passphrase);
+      recoveryWrappedPrivateKey = await wrapPkcs8WithRecovery(pkcs8Buf, rawRecoveryBytes);
+      // Re-import non-extractable private key for active in-memory session
+      runtimePrivateKey = await subtle.importKey(
+        'pkcs8',
+        pkcs8Buf,
+        { name: 'RSA-OAEP', hash: 'SHA-256' },
+        false,
+        ['decrypt', 'unwrapKey']
+      );
+    } finally {
+      wipeBuffer(pkcs8Buf);
+      wipeBuffer(rawRecoveryBytes);
+    }
+
+    // Generate per-member HMAC key for privacy-preserving duplicate-upload detection
+    var dedupRaw = crypto.getRandomValues(new Uint8Array(32));
+    var wrappedDedupCipher = await subtle.encrypt({ name: 'RSA-OAEP' }, keyPair.publicKey, dedupRaw);
+    var dedupCryptoKey = await subtle.importKey(
+      'raw',
+      dedupRaw,
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+    wipeBuffer(dedupRaw);
+
+    var wrappedDedupKey = JSON.stringify({
+      v: 1,
+      alg: 'RSA-OAEP-SHA256',
+      wrappedDekB64: bytesToBase64(wrappedDedupCipher),
+      keyVersion: 1,
+      grantedByMemberId: 'SELF',
+      grantedAt: new Date().toISOString()
+    });
+
+    return {
+      publicKeyJwk: JSON.stringify(cleanPubJwk),
+      wrappedPrivateKey: wrappedPrivateKey,
+      recoveryWrappedPrivateKey: recoveryWrappedPrivateKey,
+      wrappedDedupKey: wrappedDedupKey,
+      keyFingerprint: keyFingerprint,
+      recoveryKeyDisplay: recoveryKeyDisplay,
+      unlockedPrivateKey: runtimePrivateKey,
+      unlockedPublicKey: keyPair.publicKey,
+      unlockedDedupKey: dedupCryptoKey
+    };
+  }
+
+  async function unwrapPrivateKeyBytesWithPassphrase(passphrase, wrappedPrivJson) {
+    var env = typeof wrappedPrivJson === 'string' ? JSON.parse(wrappedPrivJson) : wrappedPrivJson;
+    var salt = base64ToBytes(env.saltB64);
+    var iv = base64ToBytes(env.ivB64);
+    var ct = base64ToBytes(env.ciphertextB64);
+    var kek = await deriveKekFromPassphrase(passphrase, salt, env.iterations || PBKDF2_ITERATIONS);
+    try {
+      return await getCrypto().subtle.decrypt(
+        { name: 'AES-GCM', iv: iv, additionalData: utf8Encode('FV-PRIVKEY-PBKDF2-v1') },
+        kek,
+        ct
+      );
+    } catch (e) {
+      throw new Error('Incorrect vault passphrase. Decryption failed.');
+    }
+  }
+
+  async function unwrapPrivateKeyBytesWithRecovery(recoveryKeyStr, recoveryWrappedJson) {
+    var rawRec = await parseRecoveryKey(recoveryKeyStr);
+    var env = typeof recoveryWrappedJson === 'string' ? JSON.parse(recoveryWrappedJson) : recoveryWrappedJson;
+    var salt = base64ToBytes(env.saltB64);
+    var iv = base64ToBytes(env.ivB64);
+    var ct = base64ToBytes(env.ciphertextB64);
+    try {
+      var kek = await deriveKekFromRecoveryBytes(rawRec, salt);
+      return await getCrypto().subtle.decrypt(
+        { name: 'AES-GCM', iv: iv, additionalData: utf8Encode('FV-PRIVKEY-RECOVERY-v1') },
+        kek,
+        ct
+      );
+    } catch (e) {
+      throw new Error('Recovery key did not match this account.');
+    } finally {
+      wipeBuffer(rawRec);
+    }
+  }
+
+  async function unlockVaultWithPassphrase(passphrase, wrappedPrivJson, publicKeyJwkStr, wrappedDedupKeyJson) {
+    var subtle = getCrypto().subtle;
+    var pkcs8Buf = await unwrapPrivateKeyBytesWithPassphrase(passphrase, wrappedPrivJson);
+    var privateKey;
+    try {
+      privateKey = await subtle.importKey(
+        'pkcs8',
+        pkcs8Buf,
+        { name: 'RSA-OAEP', hash: 'SHA-256' },
+        false,
+        ['decrypt', 'unwrapKey']
+      );
+    } finally {
+      wipeBuffer(pkcs8Buf);
+    }
+
+    var publicKey = await importPublicKeyFromJwk(publicKeyJwkStr);
+    var dedupKey = null;
+    if (wrappedDedupKeyJson) {
+      var dedupEnv = typeof wrappedDedupKeyJson === 'string' ? JSON.parse(wrappedDedupKeyJson) : wrappedDedupKeyJson;
+      var rawDedupBuf = await subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, base64ToBytes(dedupEnv.wrappedDekB64));
+      try {
+        dedupKey = await subtle.importKey('raw', rawDedupBuf, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+      } finally {
+        wipeBuffer(rawDedupBuf);
+      }
+    }
+
+    return {
+      privateKey: privateKey,
+      publicKey: publicKey,
+      dedupKey: dedupKey
+    };
+  }
+
+  async function changePassphrase(currentPassphrase, newPassphrase, currentWrappedPrivJson) {
+    if (!newPassphrase || String(newPassphrase).length < 10) {
+      throw new Error('New vault passphrase must be at least 10 characters long.');
+    }
+    var pkcs8Buf = await unwrapPrivateKeyBytesWithPassphrase(currentPassphrase, currentWrappedPrivJson);
+    try {
+      return await wrapPkcs8WithPassphrase(pkcs8Buf, newPassphrase);
+    } finally {
+      wipeBuffer(pkcs8Buf);
+    }
+  }
+
+  async function resetPassphraseWithRecoveryKey(recoveryKeyStr, newPassphrase, recoveryWrappedPrivJson) {
+    if (!newPassphrase || String(newPassphrase).length < 10) {
+      throw new Error('New vault passphrase must be at least 10 characters long.');
+    }
+    var pkcs8Buf = await unwrapPrivateKeyBytesWithRecovery(recoveryKeyStr, recoveryWrappedPrivJson);
+    try {
+      return await wrapPkcs8WithPassphrase(pkcs8Buf, newPassphrase);
+    } finally {
+      wipeBuffer(pkcs8Buf);
+    }
+  }
+
+  async function generateDocumentDek() {
+    return getCrypto().subtle.generateKey(
+      { name: 'AES-GCM', length: 256 },
+      true,
+      ['encrypt', 'decrypt']
+    );
+  }
+
+  async function wrapDekForRecipient(dekKey, recipientPublicKeyJwkStr, grantedByMemberId, keyVersion) {
+    var subtle = getCrypto().subtle;
+    var pubKey = await importPublicKeyFromJwk(recipientPublicKeyJwkStr);
+    var wrappedBuf = await subtle.wrapKey('raw', dekKey, pubKey, { name: 'RSA-OAEP' });
+    return JSON.stringify({
+      v: 1,
+      alg: 'RSA-OAEP-SHA256',
+      wrappedDekB64: bytesToBase64(wrappedBuf),
+      keyVersion: Number(keyVersion || 1),
+      grantedByMemberId: String(grantedByMemberId || ''),
+      grantedAt: new Date().toISOString()
+    });
+  }
+
+  async function unwrapDek(wrappedDekJson, unlockedPrivateKey, extractable) {
+    var env = typeof wrappedDekJson === 'string' ? JSON.parse(wrappedDekJson) : wrappedDekJson;
+    if (!env || !env.wrappedDekB64) {
+      throw new Error('Missing wrapped document encryption key.');
+    }
+    return getCrypto().subtle.unwrapKey(
+      'raw',
+      base64ToBytes(env.wrappedDekB64),
+      unlockedPrivateKey,
+      { name: 'RSA-OAEP' },
+      { name: 'AES-GCM', length: 256 },
+      !!extractable,
+      ['encrypt', 'decrypt']
+    );
+  }
+
+  async function encryptDocumentPart(dekKey, plainUint8, docId, partId, role) {
+    var crypto = getCrypto();
+    var plaintextSha256 = await sha256Hex(plainUint8);
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    var aadStr = String(docId) + '|' + String(partId) + '|' + String(role);
+    var aadBytes = utf8Encode(aadStr);
+
+    var ctBuf = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: iv, additionalData: aadBytes },
+      dekKey,
+      plainUint8
+    );
+    var ctBytes = new Uint8Array(ctBuf);
+
+    // Pack FVENC1 binary envelope: magic(6) + ver(1) + ivLen(1) + iv(12) + aadLen(2) + aad + ciphertext
+    var totalLen = FVENC_MAGIC.length + 1 + 1 + iv.length + 2 + aadBytes.length + ctBytes.length;
+    var packed = new Uint8Array(totalLen);
+    var offset = 0;
+    for (var i = 0; i < FVENC_MAGIC.length; i++) packed[offset++] = FVENC_MAGIC[i];
+    packed[offset++] = FVENC_VERSION;
+    packed[offset++] = iv.length;
+    packed.set(iv, offset); offset += iv.length;
+    packed[offset++] = (aadBytes.length >> 8) & 0xff;
+    packed[offset++] = aadBytes.length & 0xff;
+    packed.set(aadBytes, offset); offset += aadBytes.length;
+    packed.set(ctBytes, offset);
+
+    var ciphertextSha256 = await sha256Hex(packed);
+    return {
+      encryptedBase64: bytesToBase64(packed),
+      ciphertextSha256: ciphertextSha256,
+      plaintextSha256: plaintextSha256,
+      byteLength: packed.length
+    };
+  }
+
+  async function decryptDocumentPart(dekKey, encryptedBase64, expectedDocId, expectedPartId, expectedRole) {
+    var packed = base64ToBytes(encryptedBase64);
+    if (packed.length < 36) {
+      throw new Error('Corrupt encrypted file envelope (too short).');
+    }
+    for (var i = 0; i < FVENC_MAGIC.length; i++) {
+      if (packed[i] !== FVENC_MAGIC[i]) {
+        throw new Error('Invalid encrypted file header (expected FVENC1).');
+      }
+    }
+    var offset = FVENC_MAGIC.length;
+    var ver = packed[offset++];
+    if (ver !== FVENC_VERSION) {
+      throw new Error('Unsupported FVENC version: ' + ver);
+    }
+    var ivLen = packed[offset++];
+    if (ivLen !== 12) throw new Error('Invalid AES-GCM IV length.');
+    var iv = packed.subarray(offset, offset + ivLen); offset += ivLen;
+    var aadLen = (packed[offset] << 8) | packed[offset + 1]; offset += 2;
+    var aadBytes = packed.subarray(offset, offset + aadLen); offset += aadLen;
+    var ctBytes = packed.subarray(offset);
+
+    if (expectedDocId && expectedPartId && expectedRole) {
+      var expectedAad = expectedDocId + '|' + expectedPartId + '|' + expectedRole;
+      if (utf8Decode(aadBytes) !== expectedAad) {
+        throw new Error('Security error: encrypted file AAD context mismatch.');
+      }
+    }
+
+    var plainBuf = await getCrypto().subtle.decrypt(
+      { name: 'AES-GCM', iv: iv, additionalData: aadBytes },
+      dekKey,
+      ctBytes
+    );
+    var plainBytes = new Uint8Array(plainBuf);
+    var plaintextSha256 = await sha256Hex(plainBytes);
+    return {
+      plainBytes: plainBytes,
+      plaintextSha256: plaintextSha256
+    };
+  }
+
+  async function encryptJsonDetails(dekKey, detailsObj, docId) {
+    var crypto = getCrypto();
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    var aadStr = String(docId) + '|details';
+    var ctBuf = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: iv, additionalData: utf8Encode(aadStr) },
+      dekKey,
+      utf8Encode(JSON.stringify(detailsObj || {}))
+    );
+    return JSON.stringify({
+      v: 1,
+      alg: 'AES-GCM-256',
+      ivB64: bytesToBase64(iv),
+      ciphertextB64: bytesToBase64(ctBuf),
+      aad: aadStr
+    });
+  }
+
+  async function decryptJsonDetails(dekKey, encryptedDetailsJson, docId) {
+    if (!encryptedDetailsJson) return {};
+    var env = typeof encryptedDetailsJson === 'string' ? JSON.parse(encryptedDetailsJson) : encryptedDetailsJson;
+    var expectedAad = String(docId) + '|details';
+    if (env.aad && env.aad !== expectedAad) {
+      throw new Error('Encrypted details AAD mismatch.');
+    }
+    var plainBuf = await getCrypto().subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: base64ToBytes(env.ivB64),
+        additionalData: utf8Encode(expectedAad)
+      },
+      dekKey,
+      base64ToBytes(env.ciphertextB64)
+    );
+    return JSON.parse(utf8Decode(new Uint8Array(plainBuf)));
+  }
+
+  async function computeDedupTag(dedupKeyCryptoKey, plaintextSha256Hex) {
+    if (!dedupKeyCryptoKey || !plaintextSha256Hex) return '';
+    var sig = await getCrypto().subtle.sign('HMAC', dedupKeyCryptoKey, utf8Encode(plaintextSha256Hex));
+    return bytesToHex(new Uint8Array(sig));
+  }
+
+  async function sealBackupPackageForOwner(ownerPublicKeyJwkStr, backupPackageObj) {
+    var crypto = getCrypto();
+    var backupKey = await generateDocumentDek();
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    var aad = utf8Encode('FV-SEALED-BACKUP-v1|' + (backupPackageObj.backupId || ''));
+    var plainBytes = utf8Encode(JSON.stringify(backupPackageObj));
+    var ctBuf = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: iv, additionalData: aad },
+      backupKey,
+      plainBytes
+    );
+    var wrappedKeyJson = await wrapDekForRecipient(backupKey, ownerPublicKeyJwkStr, 'OWNER_EXPORT', 1);
+    return JSON.stringify({
+      format: 'FV_SEALED_BACKUP_V1',
+      createdAt: new Date().toISOString(),
+      backupId: backupPackageObj.backupId,
+      alg: 'AES-GCM-256 + RSA-OAEP-4096',
+      wrappedKey: JSON.parse(wrappedKeyJson),
+      ivB64: bytesToBase64(iv),
+      aadStr: utf8Decode(aad),
+      ciphertextSha256: await sha256Hex(new Uint8Array(ctBuf)),
+      ciphertextB64: bytesToBase64(ctBuf)
+    }, null, 2);
+  }
+
+  async function validateFileMagicAndType(file) {
+    var allowedExts = { pdf: 'application/pdf', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png' };
+    var name = String(file.name || '');
+    var extMatch = name.toLowerCase().match(/\.([a-z0-9]+)$/);
+    var ext = extMatch ? extMatch[1] : '';
+    if (!allowedExts[ext]) {
+      throw new Error('Unsupported file "' + name + '". Only PDF, JPG, JPEG, and PNG files are allowed.');
+    }
+    if (file.size <= 0) {
+      throw new Error('File "' + name + '" is empty.');
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      throw new Error('File "' + name + '" exceeds the 15 MB per-file safety limit.');
+    }
+    var buf = await file.arrayBuffer();
+    var u8 = new Uint8Array(buf);
+    var detectedMime = '';
+    if (u8.length >= 5 && u8[0] === 0x25 && u8[1] === 0x50 && u8[2] === 0x44 && u8[3] === 0x46 && u8[4] === 0x2D) {
+      detectedMime = 'application/pdf';
+    } else if (u8.length >= 3 && u8[0] === 0xFF && u8[1] === 0xD8 && u8[2] === 0xFF) {
+      detectedMime = 'image/jpeg';
+    } else if (u8.length >= 8 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4E && u8[3] === 0x47 && u8[4] === 0x0D && u8[5] === 0x0A && u8[6] === 0x1A && u8[7] === 0x0A) {
+      detectedMime = 'image/png';
+    } else {
+      throw new Error('File "' + name + '" failed binary signature check (does not match valid PDF, JPEG, or PNG header).');
+    }
+    if (detectedMime !== allowedExts[ext]) {
+      throw new Error('File extension (.' + ext + ') does not match actual binary content (' + detectedMime + ').');
+    }
+    return {
+      bytes: u8,
+      mimeType: detectedMime,
+      originalName: name,
+      size: file.size
+    };
+  }
+
+  root.FamilyVaultCrypto = {
+    PBKDF2_ITERATIONS: PBKDF2_ITERATIONS,
+    bytesToHex: bytesToHex,
+    hexToBytes: hexToBytes,
+    bytesToBase64: bytesToBase64,
+    base64ToBytes: base64ToBytes,
+    sha256Hex: sha256Hex,
+    generateMemberKeyBundle: generateMemberKeyBundle,
+    unlockVaultWithPassphrase: unlockVaultWithPassphrase,
+    changePassphrase: changePassphrase,
+    resetPassphraseWithRecoveryKey: resetPassphraseWithRecoveryKey,
+    generateDocumentDek: generateDocumentDek,
+    wrapDekForRecipient: wrapDekForRecipient,
+    unwrapDek: unwrapDek,
+    encryptDocumentPart: encryptDocumentPart,
+    decryptDocumentPart: decryptDocumentPart,
+    encryptJsonDetails: encryptJsonDetails,
+    decryptJsonDetails: decryptJsonDetails,
+    computeDedupTag: computeDedupTag,
+    sealBackupPackageForOwner: sealBackupPackageForOwner,
+    validateFileMagicAndType: validateFileMagicAndType,
+    parseRecoveryKey: parseRecoveryKey
+  };
+})(typeof window !== 'undefined' ? window : globalThis);
+</script>

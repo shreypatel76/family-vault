@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Family Vault — Secure Family Digital Document Wallet</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@600;700&family=Outfit:wght@400;500;600;700&family=Spline+Sans+Mono:wght@500&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@300..600,0..1&display=swap" rel="stylesheet">
+  <?!= include('CSS'); ?>
+</head>
+<body>
+  <div id="fv-boot-config" data-invite-token="<?= bootInviteToken ?>" class="hidden"></div>
+  <div id="fv-toast-host" class="fv-toast-host" aria-live="polite"></div>
+
+  <!-- Gate View (Auth / Initial Setup / Invite / Unlock / Error) -->
+  <div id="fv-gate-view" class="fv-gate-wrap">
+    <div class="fv-gate-card">
+      <div class="fv-brand" style="margin-bottom: 20px;">
+        <span class="fv-logo-badge" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z"/>
+            <rect x="8.5" y="10" width="7" height="5.5" rx="1.2"/>
+            <path d="M10 10V8.5a2 2 0 1 1 4 0V10"/>
+          </svg>
+        </span>
+        <div>
+          <span class="fv-brand-title">Family Vault</span>
+          <span class="fv-brand-sub">Zero-Knowledge Digital Document Wallet</span>
+        </div>
+      </div>
+      <div id="fv-gate-content">
+        <p style="color: var(--fv-ink-muted);">Verifying Google account identity and vault state...</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Main Authenticated & Unlocked App Shell -->
+  <div id="fv-app-shell" class="fv-shell hidden">
+    <!-- Mobile Top Header -->
+    <header class="fv-topbar">
+      <div class="fv-brand">
+        <span class="fv-logo-badge" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z"/>
+            <rect x="8.5" y="10" width="7" height="5.5" rx="1.2"/>
+            <path d="M10 10V8.5a2 2 0 1 1 4 0V10"/>
+          </svg>
+        </span>
+        <div>
+          <span class="fv-brand-title">Family Vault</span>
+          <span id="fv-mobile-lock-timer" class="fv-brand-sub">Encrypted &amp; Unlocked</span>
+        </div>
+      </div>
+      <div class="fv-topbar-actions">
+        <button type="button" class="fv-icon-btn" title="Lock Vault" aria-label="Lock Vault" data-action="lock-vault">
+          <span class="material-symbols-outlined">lock</span>
+        </button>
+        <button type="button" class="fv-icon-btn" title="Secure Logout" aria-label="Secure Logout" data-action="secure-logout">
+          <span class="material-symbols-outlined">logout</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Desktop Sidebar -->
+    <aside class="fv-sidebar" aria-label="Main navigation">
+      <div>
+        <div class="fv-brand">
+          <span class="fv-logo-badge" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z"/>
+              <rect x="8.5" y="10" width="7" height="5.5" rx="1.2"/>
+              <path d="M10 10V8.5a2 2 0 1 1 4 0V10"/>
+            </svg>
+          </span>
+          <div>
+            <span class="fv-brand-title">Family Vault</span>
+            <span class="fv-brand-sub">AES-256-GCM Protected</span>
+          </div>
+        </div>
+
+        <nav class="fv-side-nav">
+          <button type="button" class="fv-side-btn is-active" data-nav="dashboard">
+            <span class="material-symbols-outlined">dashboard</span>
+            <span>Dashboard</span>
+          </button>
+          <button type="button" class="fv-side-btn" data-nav="wallet">
+            <span class="material-symbols-outlined">account_balance_wallet</span>
+            <span>Family Wallets</span>
+          </button>
+          <button type="button" class="fv-side-btn" data-nav="add" id="side-nav-add">
+            <span class="material-symbols-outlined">note_add</span>
+            <span>Add Document</span>
+          </button>
+          <button type="button" class="fv-side-btn" data-nav="family">
+            <span class="material-symbols-outlined">diversity_3</span>
+            <span>Family &amp; Sharing</span>
+          </button>
+          <button type="button" class="fv-side-btn" data-nav="security">
+            <span class="material-symbols-outlined">verified_user</span>
+            <span>Security &amp; Backups</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="fv-side-footer">
+        <div style="font-size: 12.5px; color: rgba(209, 250, 229, 0.9);">
+          <div id="fv-side-user" style="font-weight: 600; color: #fff;">—</div>
+          <div id="fv-side-role" style="opacity: 0.8;">—</div>
+          <div id="fv-side-timer" class="fv-mono" style="font-size: 11px; margin-top: 4px; opacity: 0.85;">Auto-lock: 05:00</div>
+        </div>
+        <div style="display: flex; gap: 8px;">
+          <button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" style="flex: 1;" data-action="lock-vault">
+            <span class="material-symbols-outlined" style="font-size: 16px;">lock</span>
+            Lock
+          </button>
+          <button type="button" class="fv-btn fv-btn-danger fv-btn-sm" style="flex: 1;" data-action="secure-logout">
+            <span class="material-symbols-outlined" style="font-size: 16px;">logout</span>
+            Logout
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main View Canvas -->
+    <main class="fv-main">
+      <section id="view-dashboard"></section>
+      <section id="view-wallet" class="hidden"></section>
+      <section id="view-add" class="hidden"></section>
+      <section id="view-family" class="hidden"></section>
+      <section id="view-security" class="hidden"></section>
+    </main>
+
+    <!-- Mobile Bottom Navigation -->
+    <nav class="fv-bottom-nav" aria-label="Mobile navigation">
+      <button type="button" class="fv-nav-btn is-active" data-nav="dashboard">
+        <span class="fv-nav-pill"><span class="material-symbols-outlined">dashboard</span></span>
+        <span>Home</span>
+      </button>
+      <button type="button" class="fv-nav-btn" data-nav="wallet">
+        <span class="fv-nav-pill"><span class="material-symbols-outlined">account_balance_wallet</span></span>
+        <span>Wallet</span>
+      </button>
+      <button type="button" class="fv-nav-btn" data-nav="add" id="bottom-nav-add">
+        <span class="fv-nav-pill"><span class="material-symbols-outlined">add_circle</span></span>
+        <span>Add</span>
+      </button>
+      <button type="button" class="fv-nav-btn" data-nav="family">
+        <span class="fv-nav-pill"><span class="material-symbols-outlined">group</span></span>
+        <span>Family</span>
+      </button>
+      <button type="button" class="fv-nav-btn" data-nav="security">
+        <span class="fv-nav-pill"><span class="material-symbols-outlined">shield_lock</span></span>
+        <span>Security</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Modal Host -->
+  <div id="fv-modal-host" class="fv-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="fv-modal-title">
+    <div class="fv-modal">
+      <div class="fv-modal-head">
+        <h3 id="fv-modal-title">Details</h3>
+        <button type="button" class="fv-icon-btn" id="fv-modal-close" aria-label="Close modal">
+          <span class="material-symbols-outlined">close</span>
+        </button>
+      </div>
+      <div id="fv-modal-body" class="fv-modal-body"></div>
+    </div>
+  </div>
+
+  <?!= include('Encryption'); ?>
+  <?!= include('JavaScript'); ?>
+</body>
+</html>

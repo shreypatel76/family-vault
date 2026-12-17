@@ -1,0 +1,15 @@
+# Google Apps Script clasp local credentials & project binding
+.clasp.json
+.clasprc.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+.vscode/
+.idea/
+
+# Dependencies & local scratch
+node_modules/
+scratch/

@@ -1,0 +1,2540 @@
+<script>
+(function () {
+  'use strict';
+
+  var CATEGORIES_ICONS = {
+    badge: 'badge',
+    directions_car: 'directions_car',
+    flight_takeoff: 'flight_takeoff',
+    account_balance: 'account_balance',
+    medical_services: 'medical_services',
+    school: 'school',
+    home_work: 'home_work',
+    health_and_safety: 'health_and_safety',
+    folder_copy: 'folder_copy',
+    folder: 'folder'
+  };
+
+  // In-memory state ONLY — never persisted to localStorage/sessionStorage
+  var state = {
+    bootInviteToken: '',
+    sessionToken: '',
+    authMethod: '',
+    oauthClientId: '',
+    bootPayload: null,
+    currentUser: null,
+    members: [],
+    wrapRecipients: [],
+    walletPermissions: [],
+    categories: [],
+    documents: [],
+    pendingKeySync: [],
+    recentActivity: [],
+    ownerExtras: null,
+    avatarCache: {}, // memberId -> dataUrl
+    // Unlocked CryptoKey handles in memory only
+    vaultKeys: null, // { privateKey, publicKey, dedupKey }
+    decryptedDetailsCache: {}, // docId -> decrypted details object
+    decryptedPreviewCache: {}, // docId|partId -> { url, mimeType, originalName, plaintextSha256 }
+    activeObjectUrls: [], // revoked on lock/logout/modal close
+    // Navigation & UI state
+    activeView: 'dashboard',
+    selectedWalletId: '',
+    selectedDocId: '',
+    searchQuery: '',
+    filterCategoryId: 'ALL',
+    filterFavouritesOnly: false,
+    idleTimeoutSec: 300,
+    idleRemainingSec: 300,
+    idleTimerHandle: null,
+    pendingUploadState: null
+  };
+
+  function el(id) {
+    return document.getElementById(id);
+  }
+
+  function escapeHtml(str) {
+    return String(str === null || str === undefined ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function showToast(message, isError) {
+    var host = el('fv-toast-host');
+    if (!host) return;
+    var node = document.createElement('div');
+    node.className = 'fv-toast' + (isError ? ' is-error' : '');
+    node.textContent = message;
+    host.appendChild(node);
+    setTimeout(function () {
+      if (node.parentNode) node.parentNode.removeChild(node);
+    }, isError ? 5500 : 3500);
+  }
+
+  function gasCall(fnName, payload) {
+    var req = Object.assign({}, payload || {});
+    if (state.sessionToken && !req.sessionToken) {
+      req.sessionToken = state.sessionToken;
+    }
+
+    if (typeof window.__FV_GAS_BRIDGE__ === 'function') {
+      return window.__FV_GAS_BRIDGE__(fnName, req);
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return Promise.reject(new Error('You appear to be offline. Reconnect to the internet and retry.'));
+    }
+
+    return new Promise(function (resolve, reject) {
+      if (typeof google === 'undefined' || !google.script || !google.script.run) {
+        reject(new Error('Google Apps Script runtime (google.script.run) is unavailable.'));
+        return;
+      }
+      google.script.run
+        .withSuccessHandler(function (res) { resolve(res); })
+        .withFailureHandler(function (err) {
+          var msg = (err && err.message) ? err.message : String(err || 'Server request failed.');
+          if (/quota|service invoked too many times|limit/i.test(msg)) {
+            msg = 'Google Apps Script quota/rate limit reached. Wait a moment and try again. (' + msg + ')';
+          }
+          reject(new Error(msg));
+        })[fnName](req);
+    });
+  }
+
+  function revokePreviewCacheUrls() {
+    var keys = Object.keys(state.decryptedPreviewCache || {});
+    for (var i = 0; i < keys.length; i++) {
+      var item = state.decryptedPreviewCache[keys[i]];
+      if (item && item.url) {
+        try { URL.revokeObjectURL(item.url); } catch (e) {}
+      }
+    }
+    state.decryptedPreviewCache = {};
+  }
+
+  function revokeAllObjectUrls() {
+    for (var i = 0; i < state.activeObjectUrls.length; i++) {
+      try {
+        URL.revokeObjectURL(state.activeObjectUrls[i]);
+      } catch (e) {}
+    }
+    state.activeObjectUrls = [];
+  }
+
+  function wipeInMemorySecrets() {
+    state.vaultKeys = null;
+    state.decryptedDetailsCache = {};
+    revokePreviewCacheUrls();
+    revokeAllObjectUrls();
+  }
+
+  function startIdleTimer() {
+    stopIdleTimer();
+    state.idleRemainingSec = state.idleTimeoutSec;
+    updateTimerDisplay();
+    state.idleTimerHandle = setInterval(function () {
+      if (!state.vaultKeys) return;
+      state.idleRemainingSec -= 1;
+      updateTimerDisplay();
+      if (state.idleRemainingSec <= 0) {
+        lockVault('Session timed out due to inactivity. Vault locked and in-memory keys cleared.');
+      }
+    }, 1000);
+  }
+
+  function stopIdleTimer() {
+    if (state.idleTimerHandle) {
+      clearInterval(state.idleTimerHandle);
+      state.idleTimerHandle = null;
+    }
+  }
+
+  function resetIdleActivity() {
+    if (state.vaultKeys) {
+      state.idleRemainingSec = state.idleTimeoutSec;
+    }
+  }
+
+  function updateTimerDisplay() {
+    var mins = Math.floor(Math.max(0, state.idleRemainingSec) / 60);
+    var secs = Math.max(0, state.idleRemainingSec) % 60;
+    var formatted = (mins < 10 ? '0' : '') + mins + ':' + (secs < 10 ? '0' : '') + secs;
+    var sideTimer = el('fv-side-timer');
+    if (sideTimer) sideTimer.textContent = 'Auto-lock: ' + formatted;
+    var mobTimer = el('fv-mobile-lock-timer');
+    if (mobTimer) mobTimer.textContent = 'Unlocked • Auto-lock ' + formatted;
+  }
+
+  function lockVault(reasonMsg) {
+    wipeInMemorySecrets();
+    stopIdleTimer();
+    closeModal();
+    el('fv-app-shell').classList.add('hidden');
+    el('fv-gate-view').classList.remove('hidden');
+    renderUnlockGate(reasonMsg || 'Vault locked. Enter your passphrase to unlock.');
+  }
+
+  async function secureLogout() {
+    wipeInMemorySecrets();
+    stopIdleTimer();
+    closeModal();
+    try {
+      await gasCall('apiLogout', {});
+    } catch (e) {}
+    state.sessionToken = '';
+    state.currentUser = null;
+    state.documents = [];
+    state.members = [];
+    state.ownerExtras = null;
+    el('fv-app-shell').classList.add('hidden');
+    el('fv-gate-view').classList.remove('hidden');
+    renderLoggedOutGate();
+  }
+
+  // Modal helpers
+  function openModal(title, htmlOrNode, onMount) {
+    el('fv-modal-title').textContent = title;
+    var body = el('fv-modal-body');
+    if (typeof htmlOrNode === 'string') {
+      body.innerHTML = htmlOrNode;
+    } else {
+      body.innerHTML = '';
+      body.appendChild(htmlOrNode);
+    }
+    el('fv-modal-host').classList.remove('hidden');
+    if (typeof onMount === 'function') onMount(body);
+  }
+
+  function closeModal() {
+    el('fv-modal-host').classList.add('hidden');
+    el('fv-modal-body').innerHTML = '';
+    revokeAllObjectUrls();
+  }
+
+  // Navigation
+  function setActiveView(viewName) {
+    state.activeView = viewName;
+    var views = ['dashboard', 'wallet', 'add', 'family', 'security'];
+    for (var i = 0; i < views.length; i++) {
+      var section = el('view-' + views[i]);
+      if (section) {
+        section.classList.toggle('hidden', views[i] !== viewName);
+      }
+    }
+    var navButtons = document.querySelectorAll('[data-nav]');
+    for (var b = 0; b < navButtons.length; b++) {
+      var btn = navButtons[b];
+      btn.classList.toggle('is-active', btn.getAttribute('data-nav') === viewName);
+    }
+    renderCurrentView();
+  }
+
+  function renderCurrentView() {
+    if (!state.vaultKeys || !state.currentUser) return;
+    if (state.activeView === 'dashboard') renderDashboard();
+    else if (state.activeView === 'wallet') renderWallet();
+    else if (state.activeView === 'add') renderAddDocument();
+    else if (state.activeView === 'family') renderFamily();
+    else if (state.activeView === 'security') renderSecurity();
+  }
+
+  // Helpers
+  function getInitials(name) {
+    var parts = String(name || '?').trim().split(/\s+/);
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return (parts[0].charAt(0) + parts[parts.length - 1].charAt(0)).toUpperCase();
+  }
+
+  function getMemberById(id) {
+    for (var i = 0; i < state.members.length; i++) {
+      if (state.members[i].memberId === id) return state.members[i];
+    }
+    return null;
+  }
+
+  function getCategoryById(id) {
+    for (var i = 0; i < state.categories.length; i++) {
+      if (state.categories[i].categoryId === id) return state.categories[i];
+    }
+    return null;
+  }
+
+  function getUploadableWallets() {
+    var list = [];
+    for (var i = 0; i < state.walletPermissions.length; i++) {
+      var wp = state.walletPermissions[i];
+      if (wp.canUpload) {
+        var m = getMemberById(wp.walletMemberId);
+        if (m && m.status !== 'REVOKED') list.push(m);
+      }
+    }
+    return list;
+  }
+
+  function getVisibleWallets() {
+    var list = [];
+    for (var i = 0; i < state.walletPermissions.length; i++) {
+      var wp = state.walletPermissions[i];
+      var m = getMemberById(wp.walletMemberId);
+      if (m && m.status !== 'REVOKED') list.push(m);
+    }
+    return list;
+  }
+
+  function getExpiryStatus(expiryDateStr) {
+    if (!expiryDateStr) return null;
+    var exp = new Date(expiryDateStr + 'T23:59:59Z');
+    if (isNaN(exp.getTime())) return null;
+    var diffDays = Math.ceil((exp.getTime() - Date.now()) / (24 * 3600 * 1000));
+    if (diffDays < 0) return { level: 'danger', label: 'Expired ' + Math.abs(diffDays) + 'd ago', days: diffDays };
+    if (diffDays <= 30) return { level: 'warning', label: 'Expires in ' + diffDays + 'd', days: diffDays };
+    if (diffDays <= 60) return { level: 'info', label: 'Expires in ' + diffDays + 'd', days: diffDays };
+    return { level: 'ok', label: 'Exp ' + expiryDateStr, days: diffDays };
+  }
+
+  function formatShortDate(iso) {
+    if (!iso) return '—';
+    return String(iso).slice(0, 10);
+  }
+
+  function loadAvatarInto(memberId, imgOrContainerId) {
+    var member = getMemberById(memberId);
+    if (!member || !member.avatarFileId) return;
+    if (state.avatarCache[memberId]) {
+      var container = el(imgOrContainerId);
+      if (container) container.innerHTML = '<img src="' + state.avatarCache[memberId] + '" alt="' + escapeHtml(member.displayName) + '">';
+      return;
+    }
+    gasCall('apiGetMemberAvatar', { targetMemberId: memberId }).then(function (res) {
+      if (res && res.base64) {
+        var dataUrl = 'data:' + (res.mimeType || 'image/jpeg') + ';base64,' + res.base64;
+        state.avatarCache[memberId] = dataUrl;
+        var node = el(imgOrContainerId);
+        if (node) node.innerHTML = '<img src="' + dataUrl + '" alt="' + escapeHtml(member.displayName) + '">';
+      }
+    }).catch(function () {});
+  }
+
+  // Bootstrap & Gate Views
+  async function bootstrapApp(extraReq) {
+    el('fv-gate-view').classList.remove('hidden');
+    el('fv-app-shell').classList.add('hidden');
+    el('fv-gate-content').innerHTML = '<p style="color:var(--fv-ink-muted);">Authenticating Google identity and loading vault metadata...</p>';
+
+    try {
+      var req = Object.assign({ inviteToken: state.bootInviteToken, isInitialLogin: true }, extraReq || {});
+      var res = await gasCall('apiBootstrapApp', req);
+      state.bootPayload = res;
+      if (res.sessionToken) state.sessionToken = res.sessionToken;
+      if (res.oauthClientId) state.oauthClientId = res.oauthClientId;
+
+      if (res.status === 'AUTH_CONFIGURATION_REQUIRED') {
+        renderAuthConfigRequiredGate(res.message);
+        return;
+      }
+      if (res.status === 'GOOGLE_SIGNIN_REQUIRED' || res.status === 'GOOGLE_SIGNIN_FAILED') {
+        renderGoogleSignInGate(res.oauthClientId, res.message);
+        return;
+      }
+      if (res.status === 'OWNER_SETUP_REQUIRED') {
+        renderOwnerSetupGate(res.email);
+        return;
+      }
+      if (res.status === 'VAULT_NOT_INITIALIZED') {
+        renderGateError('Vault Not Initialized', res.message || 'Please ask the Family Vault owner to complete initial setup.');
+        return;
+      }
+      if (res.status === 'INVITE_READY') {
+        renderInviteSetupGate(res.invite, res.email);
+        return;
+      }
+      if (res.status && res.status.indexOf('INVITE_') === 0) {
+        renderGateError('Invitation Issue', res.message + (res.expectedEmailHint ? ' (Expected account: ' + res.expectedEmailHint + ')' : ''));
+        return;
+      }
+      if (res.status === 'AUTHENTICATED') {
+        applyBootstrapState(res);
+        if (!state.currentUser.hasKeys) {
+          renderGateError('Encryption Keys Missing', 'This account is marked active but has no registered public/wrapped keys. Contact the Vault Owner.');
+          return;
+        }
+        renderUnlockGate();
+        return;
+      }
+
+      renderGateError('Authentication Error', res.message || 'Unable to verify vault access.');
+    } catch (err) {
+      renderGateError('Access Denied', err.message);
+    }
+  }
+
+  function applyBootstrapState(res) {
+    state.authMethod = res.authMethod || '';
+    state.currentUser = res.currentUser;
+    state.members = res.members || [];
+    state.wrapRecipients = res.wrapRecipients || [];
+    state.walletPermissions = res.walletPermissions || [];
+    state.categories = res.categories || [];
+    state.documents = res.documents || [];
+    state.pendingKeySync = res.pendingKeySync || [];
+    state.recentActivity = res.recentActivity || [];
+    state.ownerExtras = res.ownerExtras || null;
+
+    if (!state.selectedWalletId || !getMemberById(state.selectedWalletId)) {
+      var visible = getVisibleWallets();
+      state.selectedWalletId = visible.length ? visible[0].memberId : state.currentUser.memberId;
+    }
+
+    var canUploadAny = getUploadableWallets().length > 0;
+    var sideAdd = el('side-nav-add');
+    var botAdd = el('bottom-nav-add');
+    if (sideAdd) sideAdd.classList.toggle('hidden', !canUploadAny);
+    if (botAdd) botAdd.classList.toggle('hidden', !canUploadAny);
+
+    el('fv-side-user').textContent = state.currentUser.displayName;
+    el('fv-side-role').textContent = state.currentUser.role + ' • ' + state.currentUser.email;
+  }
+
+  async function refreshBootstrapData() {
+    var res = await gasCall('apiBootstrapApp', { isInitialLogin: false });
+    if (res && res.status === 'AUTHENTICATED') {
+      applyBootstrapState(res);
+      state.decryptedDetailsCache = {};
+      revokePreviewCacheUrls();
+      revokeAllObjectUrls();
+      renderCurrentView();
+    }
+  }
+
+  function renderGateError(title, msg) {
+    el('fv-gate-content').innerHTML =
+      '<div class="fv-alert fv-alert-danger" style="margin-bottom:16px;">' +
+        '<span class="material-symbols-outlined">gpp_maybe</span>' +
+        '<div><strong>' + escapeHtml(title) + '</strong><br>' + escapeHtml(msg) + '</div>' +
+      '</div>' +
+      '<button type="button" class="fv-btn fv-btn-secondary" style="width:100%;" id="fv-retry-boot-btn">Retry Verification</button>';
+    el('fv-retry-boot-btn').addEventListener('click', function () { bootstrapApp(); });
+  }
+
+  function renderLoggedOutGate() {
+    el('fv-gate-content').innerHTML =
+      '<div class="fv-alert fv-alert-info" style="margin-bottom:16px;">' +
+        '<span class="material-symbols-outlined">verified_user</span>' +
+        '<div><strong>Signed Out of Family Vault</strong><br>All in-memory encryption keys, decrypted documents, and session tokens have been cleared. Note: your global browser Google Account session remains managed by accounts.google.com.</div>' +
+      '</div>' +
+      '<button type="button" class="fv-btn fv-btn-primary" style="width:100%;" id="fv-reenter-btn">Sign Back In</button>';
+    el('fv-reenter-btn').addEventListener('click', function () {
+      bootstrapApp();
+    });
+  }
+
+  function renderAuthConfigRequiredGate(msg) {
+    el('fv-gate-content').innerHTML =
+      '<div class="fv-alert fv-alert-warning" style="margin-bottom:14px;">' +
+        '<span class="material-symbols-outlined">admin_panel_settings</span>' +
+        '<div><strong>Authentication Setup Required</strong><br>' + escapeHtml(msg) + '</div>' +
+      '</div>' +
+      '<div style="font-size:13px; color:var(--fv-ink-muted); display:flex; flex-direction:column; gap:8px;">' +
+        '<p><strong>Required change (fail-closed security):</strong></p>' +
+        '<p>1. For <strong>Google Workspace</strong> families: deploy with <code>"access": "DOMAIN"</code> in <code>appsscript.json</code> so Apps Script reliably populates <code>Session.getActiveUser()</code>.</p>' +
+        '<p>2. For <strong>Consumer @gmail.com</strong> families: create a Google Cloud OAuth Web Client ID and set Script Property <code>FV_GOOGLE_OAUTH_CLIENT_ID</code> so Family Vault can verify Google Sign-In ID tokens server-side.</p>' +
+      '</div>';
+  }
+
+  function renderGoogleSignInGate(clientId, msg) {
+    el('fv-gate-content').innerHTML =
+      '<p style="margin-bottom:14px; color:var(--fv-ink-muted);">' + escapeHtml(msg || 'Verify your Google account identity to continue.') + '</p>' +
+      '<div id="fv-gis-btn-wrap" style="display:flex; justify-content:center; min-height:44px; margin-bottom:12px;"></div>' +
+      '<p style="font-size:12px; color:var(--fv-ink-subtle); text-align:center;">Your Google ID token is verified server-side before any vault data is returned.</p>';
+
+    function initGis() {
+      if (!window.google || !window.google.accounts || !window.google.accounts.id) return;
+      window.google.accounts.id.initialize({
+        client_id: clientId,
+        callback: function (resp) {
+          if (resp && resp.credential) {
+            bootstrapApp({ idToken: resp.credential });
+          }
+        }
+      });
+      window.google.accounts.id.renderButton(el('fv-gis-btn-wrap'), {
+        theme: 'outline',
+        size: 'large',
+        width: 320
+      });
+    }
+
+    if (window.google && window.google.accounts && window.google.accounts.id) {
+      initGis();
+    } else {
+      var s = document.createElement('script');
+      s.src = 'https://accounts.google.com/gsi/client';
+      s.async = true;
+      s.onload = initGis;
+      s.onerror = function () {
+        el('fv-gis-btn-wrap').innerHTML = '<div class="fv-alert fv-alert-danger">Failed to load Google Sign-In script.</div>';
+      };
+      document.head.appendChild(s);
+    }
+  }
+
+  function renderOwnerSetupGate(ownerEmail) {
+    el('fv-gate-content').innerHTML =
+      '<h2 style="font-size:20px; color:var(--fv-forest-900); margin-bottom:6px;">Initialize Family Vault</h2>' +
+      '<p style="font-size:13.5px; color:var(--fv-ink-muted); margin-bottom:16px;">Authenticated as Owner: <strong>' + escapeHtml(ownerEmail) + '</strong>. Create your personal vault passphrase to generate your 4096-bit RSA-OAEP encryption keys and private Drive/Sheets vault.</p>' +
+      '<form id="fv-owner-setup-form" class="fv-form-grid">' +
+        '<div class="fv-field"><label class="fv-label" for="setup-name">Your Name</label><input id="setup-name" class="fv-input" required placeholder="e.g., Aarav Patel"></div>' +
+        '<div class="fv-field"><label class="fv-label" for="setup-rel">Profile Label</label><input id="setup-rel" class="fv-input" value="Me" placeholder="e.g., Me, Father, Mother"></div>' +
+        '<div class="fv-field"><label class="fv-label" for="setup-pass">Vault Passphrase (min 10 characters)</label><input id="setup-pass" type="password" class="fv-input" minlength="10" required autocomplete="new-password"></div>' +
+        '<div class="fv-field"><label class="fv-label" for="setup-pass2">Confirm Passphrase</label><input id="setup-pass2" type="password" class="fv-input" minlength="10" required autocomplete="new-password"></div>' +
+        '<div id="setup-err" class="fv-alert fv-alert-danger hidden"></div>' +
+        '<button type="submit" class="fv-btn fv-btn-primary" id="setup-submit-btn">Generate Keys &amp; Initialize Vault</button>' +
+      '</form>';
+
+    el('fv-owner-setup-form').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      var errBox = el('setup-err');
+      errBox.classList.add('hidden');
+      var name = el('setup-name').value.trim();
+      var rel = el('setup-rel').value.trim() || 'Me';
+      var p1 = el('setup-pass').value;
+      var p2 = el('setup-pass2').value;
+      if (p1 !== p2) {
+        errBox.textContent = 'Passphrases do not match.';
+        errBox.classList.remove('hidden');
+        return;
+      }
+      var btn = el('setup-submit-btn');
+      btn.disabled = true;
+      btn.textContent = 'Generating RSA-OAEP-4096 keys (PBKDF2 600k)...';
+
+      try {
+        var bundle = await FamilyVaultCrypto.generateMemberKeyBundle(p1);
+        btn.textContent = 'Creating private Drive folders & Sheets database...';
+        await gasCall('apiInitializeVault', {
+          displayName: name,
+          relationshipLabel: rel,
+          publicKeyJwk: bundle.publicKeyJwk,
+          wrappedPrivateKey: bundle.wrappedPrivateKey,
+          recoveryWrappedPrivateKey: bundle.recoveryWrappedPrivateKey,
+          wrappedDedupKey: bundle.wrappedDedupKey,
+          keyFingerprint: bundle.keyFingerprint
+        });
+
+        state.vaultKeys = {
+          privateKey: bundle.unlockedPrivateKey,
+          publicKey: bundle.unlockedPublicKey,
+          dedupKey: bundle.unlockedDedupKey
+        };
+
+        renderRecoveryKeyOneTimeScreen(bundle.recoveryKeyDisplay, async function () {
+          await bootstrapApp({ isInitialLogin: false });
+          enterUnlockedApp();
+        });
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.remove('hidden');
+        btn.disabled = false;
+        btn.textContent = 'Generate Keys & Initialize Vault';
+      }
+    });
+  }
+
+  function renderInviteSetupGate(invite, email) {
+    el('fv-gate-content').innerHTML =
+      '<div class="fv-alert fv-alert-info" style="margin-bottom:14px;">' +
+        '<span class="material-symbols-outlined">mark_email_read</span>' +
+        '<div><strong>Verified Invitation</strong><br>Google Account: <strong>' + escapeHtml(email) + '</strong><br>Assigned Role: <strong>' + escapeHtml(invite.role) + '</strong></div>' +
+      '</div>' +
+      '<form id="fv-invite-setup-form" class="fv-form-grid">' +
+        '<div class="fv-field"><label class="fv-label" for="inv-name">Your Display Name</label><input id="inv-name" class="fv-input" required value="' + escapeHtml(invite.invitedName) + '"></div>' +
+        '<div class="fv-field"><label class="fv-label" for="inv-pass">Create Personal Vault Passphrase (min 10 chars)</label><input id="inv-pass" type="password" class="fv-input" minlength="10" required autocomplete="new-password"></div>' +
+        '<div class="fv-field"><label class="fv-label" for="inv-pass2">Confirm Passphrase</label><input id="inv-pass2" type="password" class="fv-input" minlength="10" required autocomplete="new-password"></div>' +
+        '<div id="inv-err" class="fv-alert fv-alert-danger hidden"></div>' +
+        '<button type="submit" class="fv-btn fv-btn-primary" id="inv-submit-btn">Activate Account &amp; Generate Keys</button>' +
+      '</form>';
+
+    el('fv-invite-setup-form').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      var errBox = el('inv-err');
+      errBox.classList.add('hidden');
+      var name = el('inv-name').value.trim();
+      var p1 = el('inv-pass').value;
+      var p2 = el('inv-pass2').value;
+      if (p1 !== p2) {
+        errBox.textContent = 'Passphrases do not match.';
+        errBox.classList.remove('hidden');
+        return;
+      }
+      var btn = el('inv-submit-btn');
+      btn.disabled = true;
+      btn.textContent = 'Generating personal encryption keys...';
+
+      try {
+        var bundle = await FamilyVaultCrypto.generateMemberKeyBundle(p1);
+        btn.textContent = 'Completing invitation verification...';
+        await gasCall('apiCompleteInviteSetup', {
+          inviteToken: state.bootInviteToken,
+          displayName: name,
+          publicKeyJwk: bundle.publicKeyJwk,
+          wrappedPrivateKey: bundle.wrappedPrivateKey,
+          recoveryWrappedPrivateKey: bundle.recoveryWrappedPrivateKey,
+          wrappedDedupKey: bundle.wrappedDedupKey,
+          keyFingerprint: bundle.keyFingerprint
+        });
+
+        state.bootInviteToken = '';
+        state.vaultKeys = {
+          privateKey: bundle.unlockedPrivateKey,
+          publicKey: bundle.unlockedPublicKey,
+          dedupKey: bundle.unlockedDedupKey
+        };
+
+        renderRecoveryKeyOneTimeScreen(bundle.recoveryKeyDisplay, async function () {
+          await bootstrapApp({ isInitialLogin: false });
+          enterUnlockedApp();
+        });
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.remove('hidden');
+        btn.disabled = false;
+        btn.textContent = 'Activate Account & Generate Keys';
+      }
+    });
+  }
+
+  function renderRecoveryKeyOneTimeScreen(recoveryKeyStr, onContinue) {
+    el('fv-gate-content').innerHTML =
+      '<h2 style="font-size:20px; color:var(--fv-forest-900); margin-bottom:8px;">Save Your Recovery Key Now</h2>' +
+      '<div class="fv-alert fv-alert-warning" style="margin-bottom:14px;">' +
+        '<span class="material-symbols-outlined">warning</span>' +
+        '<div><strong>Zero-Knowledge Warning:</strong> This recovery key is shown <strong>ONCE</strong> and is never stored on the server. If you lose BOTH your vault passphrase AND this recovery key, your encrypted private key and documents cannot be recovered by anyone.</div>' +
+      '</div>' +
+      '<div class="fv-recovery-box" id="fv-one-time-reckey">' + escapeHtml(recoveryKeyStr) + '</div>' +
+      '<div style="display:flex; gap:8px; margin:12px 0 16px;">' +
+        '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" id="fv-copy-rec-btn" style="flex:1;">Copy Recovery Key</button>' +
+        '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" id="fv-print-rec-btn" style="flex:1;">Download .txt Backup</button>' +
+      '</div>' +
+      '<label style="display:flex; align-items:flex-start; gap:8px; font-size:13px; margin-bottom:16px; cursor:pointer;">' +
+        '<input type="checkbox" id="fv-ack-rec-check" style="margin-top:3px;">' +
+        '<span>I understand the consequence of losing both my passphrase and recovery key, and I have stored this recovery key offline.</span>' +
+      '</label>' +
+      '<button type="button" class="fv-btn fv-btn-primary" id="fv-continue-rec-btn" style="width:100%;" disabled>Continue to Family Vault</button>';
+
+    el('fv-copy-rec-btn').addEventListener('click', function () {
+      if (navigator.clipboard) navigator.clipboard.writeText(recoveryKeyStr);
+      showToast('Recovery key copied to clipboard. Clear clipboard after storing safely.');
+    });
+    el('fv-print-rec-btn').addEventListener('click', function () {
+      var blob = new Blob([
+        'FAMILY VAULT — OFFLINE RECOVERY KEY\n' +
+        '====================================\n' +
+        'Created: ' + new Date().toISOString() + '\n\n' +
+        'Recovery Key:\n' + recoveryKeyStr + '\n\n' +
+        'WARNING: Keep this offline in a physical safe or password manager.\n' +
+        'Losing both your passphrase and this recovery key permanently prevents decryption.\n'
+      ], { type: 'text/plain' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = 'FamilyVault-RecoveryKey.txt';
+      a.click();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    });
+    el('fv-ack-rec-check').addEventListener('change', function (e) {
+      el('fv-continue-rec-btn').disabled = !e.target.checked;
+    });
+    el('fv-continue-rec-btn').addEventListener('click', function () {
+      onContinue();
+    });
+  }
+
+  function renderUnlockGate(infoBanner) {
+    var user = state.currentUser;
+    el('fv-gate-content').innerHTML =
+      '<div style="margin-bottom:14px;">' +
+        '<div style="font-size:13px; color:var(--fv-ink-muted);">Authenticated Google Account</div>' +
+        '<div style="font-weight:700; font-size:17px; color:var(--fv-forest-900);">' + escapeHtml(user.displayName) + ' <span class="fv-badge fv-badge-emerald">' + escapeHtml(user.role) + '</span></div>' +
+        '<div style="font-size:12.5px; color:var(--fv-ink-muted);">' + escapeHtml(user.email) + '</div>' +
+      '</div>' +
+      (infoBanner ? '<div class="fv-alert fv-alert-info" style="margin-bottom:14px;"><span class="material-symbols-outlined">lock</span><div>' + escapeHtml(infoBanner) + '</div></div>' : '') +
+      '<form id="fv-unlock-form" class="fv-form-grid">' +
+        '<div class="fv-field">' +
+          '<label class="fv-label" for="unlock-pass">Vault Passphrase</label>' +
+          '<input id="unlock-pass" type="password" class="fv-input" required placeholder="Enter your personal vault passphrase" autocomplete="current-password">' +
+        '</div>' +
+        '<div id="unlock-err" class="fv-alert fv-alert-danger hidden"></div>' +
+        '<button type="submit" class="fv-btn fv-btn-primary" id="unlock-btn">Unlock Vault</button>' +
+      '</form>' +
+      '<div style="display:flex; justify-content:space-between; align-items:center; margin-top:14px; gap:8px;">' +
+        '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" id="fv-use-rec-btn">Recover with Recovery Key</button>' +
+        '<button type="button" class="fv-btn fv-btn-danger fv-btn-sm" id="fv-gate-logout-btn">Secure Logout</button>' +
+      '</div>';
+
+    el('fv-unlock-form').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      var errBox = el('unlock-err');
+      errBox.classList.add('hidden');
+      var btn = el('unlock-btn');
+      btn.disabled = true;
+      btn.textContent = 'Deriving PBKDF2 key & unwrapping...';
+      try {
+        var keys = await FamilyVaultCrypto.unlockVaultWithPassphrase(
+          el('unlock-pass').value,
+          user.wrappedPrivateKey,
+          user.publicKeyJwk,
+          user.wrappedDedupKey
+        );
+        el('unlock-pass').value = '';
+        state.vaultKeys = keys;
+        enterUnlockedApp();
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.remove('hidden');
+        btn.disabled = false;
+        btn.textContent = 'Unlock Vault';
+      }
+    });
+
+    el('fv-use-rec-btn').addEventListener('click', function () {
+      renderRecoveryUnlockGate();
+    });
+    el('fv-gate-logout-btn').addEventListener('click', secureLogout);
+  }
+
+  function renderRecoveryUnlockGate() {
+    var user = state.currentUser;
+    el('fv-gate-content').innerHTML =
+      '<h2 style="font-size:19px; color:var(--fv-forest-900); margin-bottom:6px;">Recover Vault with Recovery Key</h2>' +
+      '<p style="font-size:13px; color:var(--fv-ink-muted); margin-bottom:14px;">Enter your offline <code>FV-...</code> recovery key to unwrap your RSA private key and set a new vault passphrase.</p>' +
+      '<form id="fv-rec-unlock-form" class="fv-form-grid">' +
+        '<div class="fv-field"><label class="fv-label" for="rec-key-in">Recovery Key</label><input id="rec-key-in" class="fv-input fv-mono" required placeholder="FV-XXXXX-XXXXX-..."></div>' +
+        '<div class="fv-field"><label class="fv-label" for="rec-new-p1">New Vault Passphrase (min 10 chars)</label><input id="rec-new-p1" type="password" class="fv-input" minlength="10" required></div>' +
+        '<div class="fv-field"><label class="fv-label" for="rec-new-p2">Confirm New Passphrase</label><input id="rec-new-p2" type="password" class="fv-input" minlength="10" required></div>' +
+        '<div id="rec-err" class="fv-alert fv-alert-danger hidden"></div>' +
+        '<div style="display:flex; gap:8px;">' +
+          '<button type="button" class="fv-btn fv-btn-secondary" id="rec-back-btn">Back</button>' +
+          '<button type="submit" class="fv-btn fv-btn-primary" id="rec-submit-btn" style="flex:1;">Reset Passphrase &amp; Unlock</button>' +
+        '</div>' +
+      '</form>';
+
+    el('rec-back-btn').addEventListener('click', function () { renderUnlockGate(); });
+    el('fv-rec-unlock-form').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      var errBox = el('rec-err');
+      errBox.classList.add('hidden');
+      var p1 = el('rec-new-p1').value;
+      var p2 = el('rec-new-p2').value;
+      if (p1 !== p2) {
+        errBox.textContent = 'New passphrases do not match.';
+        errBox.classList.remove('hidden');
+        return;
+      }
+      var btn = el('rec-submit-btn');
+      btn.disabled = true;
+      btn.textContent = 'Re-wrapping private key...';
+      try {
+        var newWrappedPriv = await FamilyVaultCrypto.resetPassphraseWithRecoveryKey(
+          el('rec-key-in').value.trim(),
+          p1,
+          user.recoveryWrappedPrivateKey
+        );
+        var updated = await gasCall('apiUpdateUserKeys', {
+          mode: 'RECOVERY',
+          wrappedPrivateKey: newWrappedPriv
+        });
+        user.wrappedPrivateKey = updated.wrappedPrivateKey;
+        user.keyVersion = updated.keyVersion;
+        state.vaultKeys = await FamilyVaultCrypto.unlockVaultWithPassphrase(
+          p1,
+          user.wrappedPrivateKey,
+          user.publicKeyJwk,
+          user.wrappedDedupKey
+        );
+        showToast('Passphrase reset with recovery key and vault unlocked.');
+        enterUnlockedApp();
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.remove('hidden');
+        btn.disabled = false;
+        btn.textContent = 'Reset Passphrase & Unlock';
+      }
+    });
+  }
+
+  function enterUnlockedApp() {
+    el('fv-gate-view').classList.add('hidden');
+    el('fv-app-shell').classList.remove('hidden');
+    startIdleTimer();
+    setActiveView('dashboard');
+    if (state.pendingKeySync && state.pendingKeySync.length > 0) {
+      syncPendingWrappedKeys(true);
+    }
+  }
+
+  async function syncPendingWrappedKeys(silent) {
+    if (!state.vaultKeys || !state.pendingKeySync || state.pendingKeySync.length === 0) return;
+    try {
+      var entries = [];
+      for (var i = 0; i < state.pendingKeySync.length; i++) {
+        var item = state.pendingKeySync[i];
+        var dek = await FamilyVaultCrypto.unwrapDek(item.callerWrappedDekJson, state.vaultKeys.privateKey, true);
+        var newWrapped = await FamilyVaultCrypto.wrapDekForRecipient(
+          dek,
+          item.recipientPublicKeyJwk,
+          state.currentUser.memberId,
+          item.keyVersion
+        );
+        entries.push({
+          docId: item.docId,
+          memberId: item.recipientMemberId,
+          wrappedDekJson: newWrapped
+        });
+      }
+      if (entries.length > 0) {
+        var res = await gasCall('apiSyncWrappedKeys', { entries: entries });
+        showToast('Synced ' + (res.syncedCount || entries.length) + ' encrypted document key(s) for newly enrolled family member(s).');
+        await refreshBootstrapData();
+      }
+    } catch (err) {
+      if (!silent) showToast('Key sync failed: ' + err.message, true);
+    }
+  }
+
+  // ==================== VIEW 1: DASHBOARD ====================
+  function renderDashboard() {
+    var root = el('view-dashboard');
+    var visibleWallets = getVisibleWallets();
+    var expiringDocs = [];
+    var favouriteDocs = [];
+
+    for (var i = 0; i < state.documents.length; i++) {
+      var d = state.documents[i];
+      if (d.isFavourite) favouriteDocs.push(d);
+      var exp = getExpiryStatus(d.expiryDate);
+      if (exp && exp.days <= 60) {
+        expiringDocs.push({ doc: d, exp: exp });
+      }
+    }
+
+    var latestBackup = (state.ownerExtras && state.ownerExtras.backups && state.ownerExtras.backups[0]) || null;
+    var secLabel = 'AES-256-GCM';
+    var secMeta = latestBackup ? ('Last backup: ' + latestBackup.verificationStatus) : 'Zero-knowledge active';
+
+    var html =
+      '<div class="fv-hero">' +
+        '<div class="fv-hero-top">' +
+          '<div>' +
+            '<span class="fv-badge fv-badge-emerald" style="margin-bottom:8px;">' + escapeHtml(state.currentUser.role) + ' • Vault Unlocked</span>' +
+            '<h1>Welcome back, ' + escapeHtml(state.currentUser.displayName) + '</h1>' +
+            '<p>Every file is encrypted in your browser with AES-256-GCM before touching Google Drive.</p>' +
+          '</div>' +
+          '<div style="display:flex; gap:8px; flex-wrap:wrap;">' +
+            (getUploadableWallets().length > 0 ? '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" id="dash-add-doc-btn"><span class="material-symbols-outlined" style="font-size:17px;">add_card</span> Add Document</button>' : '') +
+            (state.currentUser.role === 'OWNER' ? '<button type="button" class="fv-btn fv-btn-emerald fv-btn-sm" id="dash-add-member-btn"><span class="material-symbols-outlined" style="font-size:17px;">person_add</span> Add Member</button>' : '') +
+          '</div>' +
+        '</div>' +
+      '</div>';
+
+    if (state.pendingKeySync && state.pendingKeySync.length > 0) {
+      html +=
+        '<div class="fv-alert fv-alert-info" style="margin-bottom:18px; justify-content:space-between; align-items:center;">' +
+          '<div style="display:flex; gap:10px; align-items:center;">' +
+            '<span class="material-symbols-outlined">vpn_key</span>' +
+            '<div><strong>' + state.pendingKeySync.length + ' Pending Document Key Wrap(s)</strong><br>Newly enrolled authorized member(s) are ready to receive RSA-OAEP wrapped document keys.</div>' +
+          '</div>' +
+          '<button type="button" class="fv-btn fv-btn-primary fv-btn-sm" id="dash-sync-keys-btn">Sync Keys Now</button>' +
+        '</div>';
+    }
+
+    html +=
+      '<div class="fv-stats-grid">' +
+        '<div class="fv-stat-card"><span class="fv-stat-label">Total Family Members</span><span class="fv-stat-value">' + visibleWallets.length + '</span><span class="fv-stat-meta">Authorized wallets</span></div>' +
+        '<div class="fv-stat-card"><span class="fv-stat-label">Total Documents</span><span class="fv-stat-value">' + state.documents.length + '</span><span class="fv-stat-meta">SHA-256 verified</span></div>' +
+        '<div class="fv-stat-card"><span class="fv-stat-label">Expiry Alerts</span><span class="fv-stat-value">' + expiringDocs.length + '</span><span class="fv-stat-meta">Within 60 days</span></div>' +
+        '<div class="fv-stat-card"><span class="fv-stat-label">Security Status</span><span class="fv-stat-value" style="font-size:19px;">' + escapeHtml(secLabel) + '</span><span class="fv-stat-meta">' + escapeHtml(secMeta) + '</span></div>' +
+      '</div>' +
+      '<form id="dash-quick-search-form" style="display:flex; gap:8px; margin-bottom:20px;">' +
+        '<input id="dash-quick-search-input" class="fv-input" placeholder="Search documents by name, category, or family member...">' +
+        '<button type="submit" class="fv-btn fv-btn-secondary fv-btn-sm"><span class="material-symbols-outlined" style="font-size:18px;">search</span> Search</button>' +
+      '</form>';
+
+    // Expiry Reminders
+    if (expiringDocs.length > 0) {
+      html += '<div class="fv-panel" style="margin-bottom:20px;">' +
+        '<div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:12px;">' +
+          '<h2 style="font-size:17px;">Expiry-Date Reminders</h2>' +
+          '<span class="fv-badge fv-badge-warning">' + expiringDocs.length + ' Attention Needed</span>' +
+        '</div>' +
+        '<div style="display:flex; flex-direction:column; gap:8px;">';
+      for (var ex = 0; ex < expiringDocs.length; ex++) {
+        var item = expiringDocs[ex];
+        var ownerMem = getMemberById(item.doc.walletMemberId);
+        html += '<div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:10px 12px; border-radius:12px; background:var(--fv-surface-soft);">' +
+          '<div><strong>' + escapeHtml(item.doc.docName) + '</strong> <span style="color:var(--fv-ink-muted); font-size:13px;">(' + escapeHtml(ownerMem ? ownerMem.displayName : '') + ' • ' + escapeHtml(item.doc.categoryName) + ')</span></div>' +
+          '<div style="display:flex; align-items:center; gap:8px;">' +
+            '<span class="fv-badge fv-badge-' + (item.exp.level === 'danger' ? 'danger' : 'warning') + '">' + escapeHtml(item.exp.label) + '</span>' +
+            '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" data-open-doc="' + escapeHtml(item.doc.docId) + '" data-open-wallet="' + escapeHtml(item.doc.walletMemberId) + '">Open</button>' +
+          '</div>' +
+        '</div>';
+      }
+      html += '</div></div>';
+    }
+
+    // Family Member Wallet Cards
+    html +=
+      '<div class="fv-page-head" style="margin-bottom:12px;">' +
+        '<div><h2 style="font-size:20px;">Family Member Wallets</h2><p class="fv-page-sub">Select a wallet to view stacked encrypted cards.</p></div>' +
+      '</div>' +
+      '<div class="fv-wallets-grid">';
+
+    for (var w = 0; w < visibleWallets.length; w++) {
+      var mem = visibleWallets[w];
+      var count = 0;
+      for (var dc = 0; dc < state.documents.length; dc++) {
+        if (state.documents[dc].walletMemberId === mem.memberId) count++;
+      }
+      var avatarId = 'dash-avatar-' + mem.memberId;
+      html +=
+        '<article class="fv-wallet-card">' +
+          '<div class="fv-wallet-head">' +
+            '<div class="fv-avatar" id="' + avatarId + '">' + escapeHtml(getInitials(mem.displayName)) + '</div>' +
+            '<div style="flex:1; min-width:0;">' +
+              '<h3 style="font-size:17px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">' + escapeHtml(mem.displayName) + '</h3>' +
+              '<div style="font-size:12.5px; color:var(--fv-ink-muted);">' + escapeHtml(mem.relationshipLabel || 'Family') + ' • ' + escapeHtml(mem.role) + '</div>' +
+            '</div>' +
+            '<span class="fv-badge fv-badge-emerald">' + count + ' doc' + (count === 1 ? '' : 's') + '</span>' +
+          '</div>' +
+          '<div style="display:flex; align-items:center; justify-content:space-between; font-size:12.5px; color:var(--fv-ink-muted);">' +
+            '<span>' + (mem.hasKeys ? 'RSA-OAEP Keys Active' : (mem.status === 'PENDING_INVITE' ? 'Invite Pending' : 'Managed Wallet')) + '</span>' +
+            '<button type="button" class="fv-btn fv-btn-primary fv-btn-sm" data-goto-wallet="' + escapeHtml(mem.memberId) + '">Open Wallet</button>' +
+          '</div>' +
+        '</article>';
+    }
+
+    if (state.currentUser.role === 'OWNER') {
+      html +=
+        '<article class="fv-wallet-card" style="justify-content:center; align-items:center; text-align:center; border-style:dashed; background:var(--fv-surface-soft);">' +
+          '<span class="material-symbols-outlined" style="font-size:32px; color:var(--fv-emerald-600);">person_add</span>' +
+          '<h3 style="font-size:16px;">Add Family Member</h3>' +
+          '<p style="font-size:12.5px; color:var(--fv-ink-muted);">Create a new wallet profile or send a secure WhatsApp invite.</p>' +
+          '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" id="dash-card-add-member">Add or Invite</button>' +
+        '</article>';
+    }
+    html += '</div>';
+
+    // Recently Added + Favourites + Recent Activity
+    html += '<div class="fv-form-grid fv-form-grid-2">';
+
+    html += '<div class="fv-panel"><h2 style="font-size:17px; margin-bottom:12px;">Recently Added &amp; Favourites</h2>';
+    var quickList = favouriteDocs.slice(0, 3).concat(state.documents.slice(0, 4));
+    var seenQuick = {};
+    var uniqueQuick = [];
+    for (var q = 0; q < quickList.length && uniqueQuick.length < 5; q++) {
+      if (!seenQuick[quickList[q].docId]) {
+        seenQuick[quickList[q].docId] = true;
+        uniqueQuick.push(quickList[q]);
+      }
+    }
+    if (uniqueQuick.length === 0) {
+      html += '<p style="font-size:13.5px; color:var(--fv-ink-muted);">No documents uploaded yet. Add your first encrypted document to get started.</p>';
+    } else {
+      html += '<div style="display:flex; flex-direction:column; gap:8px;">';
+      for (var uq = 0; uq < uniqueQuick.length; uq++) {
+        var qd = uniqueQuick[uq];
+        var qOwner = getMemberById(qd.walletMemberId);
+        html += '<div style="display:flex; align-items:center; justify-content:space-between; gap:8px; padding:10px 12px; border-radius:12px; background:var(--fv-surface-soft);">' +
+          '<div>' +
+            '<div style="font-weight:600;">' + (qd.isFavourite ? '★ ' : '') + escapeHtml(qd.docName) + '</div>' +
+            '<div style="font-size:12px; color:var(--fv-ink-muted);">' + escapeHtml(qOwner ? qOwner.displayName : '') + ' • ' + escapeHtml(qd.categoryName) + ' • ' + formatShortDate(qd.createdAt) + '</div>' +
+          '</div>' +
+          '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" data-open-doc="' + escapeHtml(qd.docId) + '" data-open-wallet="' + escapeHtml(qd.walletMemberId) + '">View</button>' +
+        '</div>';
+      }
+      html += '</div>';
+    }
+    html += '</div>';
+
+    html += '<div class="fv-panel"><h2 style="font-size:17px; margin-bottom:12px;">Recent Activity</h2>';
+    if (state.recentActivity.length === 0) {
+      html += '<p style="font-size:13.5px; color:var(--fv-ink-muted);">No activity recorded yet.</p>';
+    } else {
+      html += '<div style="display:flex; flex-direction:column; gap:8px; max-height:280px; overflow-y:auto;">';
+      for (var act = 0; act < Math.min(8, state.recentActivity.length); act++) {
+        var lg = state.recentActivity[act];
+        html += '<div style="padding:8px 10px; border-left:3px solid ' + (lg.status === 'SUCCESS' ? 'var(--fv-emerald-500)' : 'var(--fv-danger)') + '; background:var(--fv-surface-soft); border-radius:0 10px 10px 0;">' +
+          '<div style="font-size:12.5px; font-weight:600;">' + escapeHtml(lg.eventType) + ' <span style="font-weight:400; color:var(--fv-ink-muted);">(' + formatShortDate(lg.timestamp) + ')</span></div>' +
+          '<div style="font-size:12px; color:var(--fv-ink-muted);">' + escapeHtml(lg.summary) + '</div>' +
+        '</div>';
+      }
+      html += '</div>';
+    }
+    html += '</div></div>';
+
+    root.innerHTML = html;
+
+    for (var av = 0; av < visibleWallets.length; av++) {
+      loadAvatarInto(visibleWallets[av].memberId, 'dash-avatar-' + visibleWallets[av].memberId);
+    }
+
+    var addDocBtn = el('dash-add-doc-btn');
+    if (addDocBtn) addDocBtn.addEventListener('click', function () { setActiveView('add'); });
+    var addMemBtn = el('dash-add-member-btn');
+    if (addMemBtn) addMemBtn.addEventListener('click', function () { setActiveView('family'); });
+    var cardAddMemBtn = el('dash-card-add-member');
+    if (cardAddMemBtn) cardAddMemBtn.addEventListener('click', function () { setActiveView('family'); });
+    var syncBtn = el('dash-sync-keys-btn');
+    if (syncBtn) syncBtn.addEventListener('click', function () { syncPendingWrappedKeys(false); });
+    var quickSearchForm = el('dash-quick-search-form');
+    if (quickSearchForm) {
+      quickSearchForm.addEventListener('submit', function (e) {
+        e.preventDefault();
+        state.searchQuery = (el('dash-quick-search-input').value || '').trim();
+        state.selectedWalletId = 'ALL_WALLETS';
+        state.selectedDocId = '';
+        setActiveView('wallet');
+      });
+    }
+
+    root.querySelectorAll('[data-goto-wallet]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        state.selectedWalletId = btn.getAttribute('data-goto-wallet');
+        state.selectedDocId = '';
+        setActiveView('wallet');
+      });
+    });
+
+    root.querySelectorAll('[data-open-doc]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        state.selectedWalletId = btn.getAttribute('data-open-wallet');
+        state.selectedDocId = btn.getAttribute('data-open-doc');
+        setActiveView('wallet');
+      });
+    });
+  }
+
+  // ==================== VIEW 2: INDIVIDUAL WALLET (STACKED CARDS) ====================
+  function renderWallet() {
+    var root = el('view-wallet');
+    var wallets = getVisibleWallets();
+    if (!state.selectedWalletId && wallets.length) state.selectedWalletId = wallets[0].memberId;
+    var activeWalletMember = getMemberById(state.selectedWalletId);
+
+    var filteredDocs = state.documents.filter(function (doc) {
+      if (state.selectedWalletId !== 'ALL_WALLETS' && doc.walletMemberId !== state.selectedWalletId) return false;
+      if (state.filterCategoryId !== 'ALL' && doc.categoryId !== state.filterCategoryId) return false;
+      if (state.filterFavouritesOnly && !doc.isFavourite) return false;
+      if (state.searchQuery) {
+        var q = state.searchQuery.toLowerCase();
+        var wm = getMemberById(doc.walletMemberId);
+        var det = state.decryptedDetailsCache[doc.docId];
+        var haystack = [
+          doc.docName,
+          doc.categoryName,
+          wm ? wm.displayName : '',
+          det ? (det.documentNumber || '') : '',
+          det ? (det.notes || '') : ''
+        ].join(' ').toLowerCase();
+        if (haystack.indexOf(q) === -1) return false;
+      }
+      return true;
+    });
+
+    if (filteredDocs.length > 0) {
+      var exists = filteredDocs.some(function (d) { return d.docId === state.selectedDocId; });
+      if (!exists) state.selectedDocId = filteredDocs[0].docId;
+    } else {
+      state.selectedDocId = '';
+    }
+
+    var selectedDoc = filteredDocs.find(function (d) { return d.docId === state.selectedDocId; }) || null;
+
+    var html =
+      '<div class="fv-page-head">' +
+        '<div>' +
+          '<h1 class="fv-page-title">' + (state.selectedWalletId === 'ALL_WALLETS' ? 'All Authorized Wallets' : escapeHtml((activeWalletMember ? activeWalletMember.displayName : 'Member') + "'s Wallet")) + '</h1>' +
+          '<p class="fv-page-sub">Tap any stacked card to lift it, decrypt details, preview pages, or manage permissions.</p>' +
+        '</div>' +
+        (getUploadableWallets().length > 0 ? '<button type="button" class="fv-btn fv-btn-primary fv-btn-sm" id="wallet-new-doc-btn"><span class="material-symbols-outlined" style="font-size:17px;">add</span> Add to Wallet</button>' : '') +
+      '</div>';
+
+    // Wallet Member Switcher Pills
+    html += '<div class="fv-member-pills">';
+    html += '<button type="button" class="fv-pill-tab ' + (state.selectedWalletId === 'ALL_WALLETS' ? 'is-active' : '') + '" data-wallet-tab="ALL_WALLETS">All Authorized (' + state.documents.length + ')</button>';
+    for (var w = 0; w < wallets.length; w++) {
+      var wmItem = wallets[w];
+      html += '<button type="button" class="fv-pill-tab ' + (state.selectedWalletId === wmItem.memberId ? 'is-active' : '') + '" data-wallet-tab="' + escapeHtml(wmItem.memberId) + '">' + escapeHtml(wmItem.displayName) + '</button>';
+    }
+    html += '</div>';
+
+    // Search & Category Filters
+    html += '<div class="fv-filter-bar">' +
+      '<input id="wallet-search-input" class="fv-input" placeholder="Search by document name, category, member, or doc #..." value="' + escapeHtml(state.searchQuery) + '">' +
+      '<select id="wallet-cat-select" class="fv-select">' +
+        '<option value="ALL">All Categories</option>';
+    for (var c = 0; c < state.categories.length; c++) {
+      var cat = state.categories[c];
+      html += '<option value="' + escapeHtml(cat.categoryId) + '"' + (state.filterCategoryId === cat.categoryId ? ' selected' : '') + '>' + escapeHtml(cat.name) + '</option>';
+    }
+    html += '</select>' +
+      '<button type="button" id="wallet-fav-toggle" class="fv-btn ' + (state.filterFavouritesOnly ? 'fv-btn-primary' : 'fv-btn-secondary') + ' fv-btn-sm">' + (state.filterFavouritesOnly ? '★ Favourites' : '☆ Favourites') + '</button>' +
+    '</div>';
+
+    if (filteredDocs.length === 0) {
+      html += '<div class="fv-panel" style="text-align:center; padding:42px 20px;">' +
+        '<span class="material-symbols-outlined" style="font-size:44px; color:var(--fv-emerald-600);">style</span>' +
+        '<h3 style="margin-top:8px;">No Matching Cards in Wallet</h3>' +
+        '<p style="color:var(--fv-ink-muted); margin:6px 0 16px;">Try clearing filters or upload an encrypted document to this wallet.</p>' +
+      '</div>';
+      root.innerHTML = html;
+      bindWalletEvents(root);
+      return;
+    }
+
+    html += '<div class="fv-wallet-layout">';
+
+    // Left: Overlapping Stacked Cards
+    html += '<div class="fv-card-stack">';
+    for (var i = 0; i < filteredDocs.length; i++) {
+      var doc = filteredDocs[i];
+      var catObj = getCategoryById(doc.categoryId);
+      var theme = (catObj && catObj.colorTheme) ? catObj.colorTheme : 'forest';
+      var iconName = (catObj && CATEGORIES_ICONS[catObj.icon]) ? CATEGORIES_ICONS[catObj.icon] : 'description';
+      var isSel = doc.docId === state.selectedDocId;
+      var exp = getExpiryStatus(doc.expiryDate);
+      var owner = getMemberById(doc.walletMemberId);
+      var partCount = (doc.parts && doc.parts.length) || 0;
+      var cachedDetails = state.decryptedDetailsCache[doc.docId];
+      var maskedNum = cachedDetails && cachedDetails.documentNumber
+        ? ('•••• ' + String(cachedDetails.documentNumber).slice(-4))
+        : (doc.wrappedDekJson ? 'Encrypted Details' : 'Key Sync Pending');
+
+      html +=
+        '<div class="fv-doc-card fv-theme-' + escapeHtml(theme) + (isSel ? ' is-selected' : '') + '" tabindex="0" role="button" data-select-card="' + escapeHtml(doc.docId) + '">' +
+          '<div class="fv-doc-card-top">' +
+            '<div style="display:flex; align-items:center; gap:12px;">' +
+              '<span class="fv-doc-chip"><span class="material-symbols-outlined">' + escapeHtml(iconName) + '</span></span>' +
+              '<div>' +
+                '<div class="fv-doc-title">' + escapeHtml(doc.docName) + '</div>' +
+                '<div class="fv-doc-cat">' + escapeHtml(doc.categoryName) + ' • ' + escapeHtml(owner ? owner.displayName : '') + '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div style="display:flex; align-items:center; gap:6px;">' +
+              (doc.isFavourite ? '<span class="fv-doc-pill">★</span>' : '') +
+              '<span class="fv-doc-pill">' + partCount + ' page' + (partCount === 1 ? '' : 's') + '</span>' +
+            '</div>' +
+          '</div>' +
+          '<div class="fv-doc-card-bottom">' +
+            '<span class="fv-mono">' + escapeHtml(maskedNum) + '</span>' +
+            '<span>Uploaded ' + formatShortDate(doc.createdAt) + (exp ? ' • ' + escapeHtml(exp.label) : '') + '</span>' +
+          '</div>' +
+        '</div>';
+    }
+    html += '</div>';
+
+    // Right: Selected Card Inspector & Actions
+    html += '<aside class="fv-inspector" id="fv-card-inspector">';
+    if (selectedDoc) {
+      html += buildInspectorHtml(selectedDoc);
+    }
+    html += '</aside></div>';
+
+    root.innerHTML = html;
+    bindWalletEvents(root);
+    if (selectedDoc) {
+      loadDecryptedInspectorDetails(selectedDoc);
+    }
+  }
+
+  function buildInspectorHtml(doc) {
+    var owner = getMemberById(doc.walletMemberId);
+    var exp = getExpiryStatus(doc.expiryDate);
+    var parts = doc.parts || [];
+    var det = state.decryptedDetailsCache[doc.docId];
+
+    var h =
+      '<div style="display:flex; align-items:flex-start; justify-content:space-between; gap:10px; margin-bottom:14px;">' +
+        '<div>' +
+          '<span class="fv-badge fv-badge-emerald" style="margin-bottom:6px;">' + escapeHtml(doc.categoryName) + '</span>' +
+          '<h2 style="font-size:20px; color:var(--fv-forest-900);">' + escapeHtml(doc.docName) + '</h2>' +
+          '<div style="font-size:12.5px; color:var(--fv-ink-muted);">Wallet: ' + escapeHtml(owner ? owner.displayName : 'Unknown') + ' • Key v' + doc.keyVersion + '</div>' +
+        '</div>' +
+        (doc.canEdit ? '<button type="button" class="fv-icon-btn" title="Toggle Favourite" id="insp-fav-btn">' + (doc.isFavourite ? '★' : '☆') + '</button>' : '') +
+      '</div>';
+
+    if (!doc.wrappedDekJson) {
+      h += '<div class="fv-alert fv-alert-warning" style="margin-bottom:14px;"><span class="material-symbols-outlined">vpn_key_off</span><div>Encrypted key not yet synced to your account. Ask the Vault Owner or wallet editor to open their dashboard to sync wrapped keys for your account.</div></div>';
+    } else if (!det) {
+      h += '<p style="font-size:13px; color:var(--fv-ink-muted); margin-bottom:12px;">Decrypting document details with your private key...</p>';
+    } else {
+      h += '<div style="background:var(--fv-surface-soft); border-radius:12px; padding:12px; margin-bottom:14px; font-size:13px; display:flex; flex-direction:column; gap:6px;">' +
+        '<div><strong>Document Number:</strong> <span class="fv-mono">' + escapeHtml(det.documentNumber || 'Not specified') + '</span></div>' +
+        '<div><strong>Issue Date:</strong> ' + escapeHtml(doc.issueDate || '—') + ' &nbsp;|&nbsp; <strong>Expiry:</strong> ' + escapeHtml(doc.expiryDate || '—') + (exp ? ' <span class="fv-badge fv-badge-' + (exp.level === 'danger' ? 'danger' : (exp.level === 'warning' ? 'warning' : 'emerald')) + '">' + escapeHtml(exp.label) + '</span>' : '') + '</div>' +
+        (det.notes ? '<div><strong>Notes:</strong> ' + escapeHtml(det.notes) + '</div>' : '') +
+      '</div>';
+    }
+
+    h += '<div style="margin-bottom:14px;"><div class="fv-label" style="margin-bottom:6px;">Front / Back &amp; Pages (' + parts.length + ')</div>' +
+      '<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(120px, 1fr)); gap:8px; margin-bottom:8px;">';
+    for (var p = 0; p < parts.length; p++) {
+      var pt = parts[p];
+      var cacheKey = doc.docId + '|' + pt.partId;
+      var cachedPrev = state.decryptedPreviewCache[cacheKey];
+      if (pt.role === 'front' || pt.role === 'back' || cachedPrev) {
+        h += '<button type="button" data-open-part-idx="' + p + '" style="text-align:left; border:1px solid var(--fv-border); border-radius:12px; padding:8px; background:var(--fv-surface-soft); cursor:pointer; display:flex; flex-direction:column; gap:6px;">' +
+          '<span style="font-size:11.5px; font-weight:700; color:var(--fv-forest-900);">' + escapeHtml(pt.label || pt.role) + '</span>';
+        if (cachedPrev && cachedPrev.mimeType !== 'application/pdf') {
+          h += '<img src="' + cachedPrev.url + '" alt="' + escapeHtml(pt.label || pt.role) + '" style="width:100%; height:78px; object-fit:cover; border-radius:8px;">';
+        } else if (cachedPrev && cachedPrev.mimeType === 'application/pdf') {
+          h += '<div style="height:78px; border-radius:8px; background:#fff; border:1px solid var(--fv-border); display:flex; flex-direction:column; align-items:center; justify-content:center; color:var(--fv-forest-800); font-size:11.5px; font-weight:600;"><span class="material-symbols-outlined">picture_as_pdf</span>PDF Ready</div>';
+        } else {
+          h += '<div style="height:78px; border-radius:8px; background:#fff; border:1px dashed var(--fv-border-strong); display:flex; flex-direction:column; align-items:center; justify-content:center; color:var(--fv-ink-muted); font-size:11px;"><span class="material-symbols-outlined" style="font-size:20px;">encrypted</span>' + Math.ceil((pt.byteLength || 0) / 1024) + ' KB</div>';
+        }
+        h += '</button>';
+      }
+    }
+    h += '</div><div style="display:flex; flex-wrap:wrap; gap:6px;">';
+    for (var pb = 0; pb < parts.length; pb++) {
+      h += '<span class="fv-badge fv-badge-neutral">' + escapeHtml(parts[pb].label || parts[pb].role) + ' (' + Math.ceil((parts[pb].byteLength || 0) / 1024) + ' KB)</span>';
+    }
+    h += '</div></div>';
+
+    h += '<div style="display:flex; flex-wrap:wrap; gap:8px;">';
+    if (doc.wrappedDekJson) {
+      h += '<button type="button" class="fv-btn fv-btn-primary fv-btn-sm" id="insp-view-btn"><span class="material-symbols-outlined" style="font-size:17px;">visibility</span> View &amp; Decrypt</button>';
+      if (doc.canDownload) {
+        h += '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" id="insp-dl-btn"><span class="material-symbols-outlined" style="font-size:17px;">download</span> Download</button>';
+      }
+    }
+    if (doc.canEdit) {
+      h += '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" id="insp-edit-btn"><span class="material-symbols-outlined" style="font-size:17px;">edit</span> Edit / Rotate Key</button>';
+    }
+    if (doc.canDelete) {
+      h += '<button type="button" class="fv-btn fv-btn-danger fv-btn-sm" id="insp-del-btn"><span class="material-symbols-outlined" style="font-size:17px;">delete</span> Delete</button>';
+    }
+    h += '</div>';
+
+    return h;
+  }
+
+  async function loadDecryptedInspectorDetails(doc) {
+    if (!doc || !doc.wrappedDekJson || !state.vaultKeys) return;
+    var needsDetails = !state.decryptedDetailsCache[doc.docId];
+    try {
+      if (needsDetails) {
+        var dek = await FamilyVaultCrypto.unwrapDek(doc.wrappedDekJson, state.vaultKeys.privateKey, false);
+        var details = await FamilyVaultCrypto.decryptJsonDetails(dek, doc.encryptedDetailsJson, doc.docId);
+        state.decryptedDetailsCache[doc.docId] = details;
+      }
+
+      // Decrypt Front and Back preview thumbnails into in-memory cache if not yet loaded
+      var parts = doc.parts || [];
+      var previewLoaded = false;
+      for (var i = 0; i < parts.length; i++) {
+        var pt = parts[i];
+        if (pt.role !== 'front' && pt.role !== 'back') continue;
+        var cacheKey = doc.docId + '|' + pt.partId;
+        if (!state.decryptedPreviewCache[cacheKey]) {
+          try {
+            var res = await decryptPartFromServer(doc, pt, 'VIEW');
+            var blob = new Blob([res.bytes], { type: res.mimeType });
+            var url = URL.createObjectURL(blob);
+            state.decryptedPreviewCache[cacheKey] = {
+              url: url,
+              mimeType: res.mimeType,
+              originalName: res.originalName,
+              plaintextSha256: res.plaintextSha256
+            };
+            previewLoaded = true;
+          } catch (partErr) {
+            // Keep inspector readable even if a part fetch fails; error shown on full View
+          }
+        }
+      }
+
+      var insp = el('fv-card-inspector');
+      if (insp && state.selectedDocId === doc.docId) {
+        insp.innerHTML = buildInspectorHtml(doc);
+        bindInspectorActions(doc);
+      } else if (!needsDetails && !previewLoaded) {
+        bindInspectorActions(doc);
+      }
+    } catch (err) {
+      var inspErr = el('fv-card-inspector');
+      if (inspErr && state.selectedDocId === doc.docId) {
+        inspErr.innerHTML += '<div class="fv-alert fv-alert-danger" style="margin-top:10px;">Failed to decrypt details: ' + escapeHtml(err.message) + '</div>';
+      }
+    }
+  }
+
+  function bindInspectorActions(doc) {
+    var favBtn = el('insp-fav-btn');
+    if (favBtn) {
+      favBtn.addEventListener('click', async function () {
+        try {
+          await gasCall('apiUpdateDocument', { docId: doc.docId, isFavourite: !doc.isFavourite });
+          doc.isFavourite = !doc.isFavourite;
+          renderWallet();
+        } catch (err) { showToast(err.message, true); }
+      });
+    }
+    var viewBtn = el('insp-view-btn');
+    if (viewBtn) viewBtn.addEventListener('click', function () { openDocumentViewerModal(doc, 0); });
+    document.querySelectorAll('#fv-card-inspector [data-open-part-idx]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var idx = parseInt(btn.getAttribute('data-open-part-idx'), 10) || 0;
+        openDocumentViewerModal(doc, idx);
+      });
+    });
+    var dlBtn = el('insp-dl-btn');
+    if (dlBtn) dlBtn.addEventListener('click', function () { downloadDecryptedDocument(doc); });
+    var editBtn = el('insp-edit-btn');
+    if (editBtn) editBtn.addEventListener('click', function () { openEditDocumentModal(doc); });
+    var delBtn = el('insp-del-btn');
+    if (delBtn) {
+      delBtn.addEventListener('click', async function () {
+        if (!confirm('Permanently delete "' + doc.docName + '" and trash its encrypted Google Drive files?')) return;
+        try {
+          await gasCall('apiDeleteDocument', { docId: doc.docId });
+          showToast('Document deleted and encrypted Drive blobs trashed.');
+          await refreshBootstrapData();
+        } catch (err) { showToast(err.message, true); }
+      });
+    }
+  }
+
+  function bindWalletEvents(root) {
+    var newDocBtn = el('wallet-new-doc-btn');
+    if (newDocBtn) newDocBtn.addEventListener('click', function () { setActiveView('add'); });
+
+    root.querySelectorAll('[data-wallet-tab]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        state.selectedWalletId = btn.getAttribute('data-wallet-tab');
+        state.selectedDocId = '';
+        renderWallet();
+      });
+    });
+
+    var sInput = el('wallet-search-input');
+    if (sInput) {
+      sInput.addEventListener('input', function () {
+        state.searchQuery = sInput.value;
+        var pos = sInput.selectionStart;
+        renderWallet();
+        var nextInput = el('wallet-search-input');
+        if (nextInput) { nextInput.focus(); nextInput.setSelectionRange(pos, pos); }
+      });
+    }
+    var cSel = el('wallet-cat-select');
+    if (cSel) cSel.addEventListener('change', function () { state.filterCategoryId = cSel.value; renderWallet(); });
+    var favToggle = el('wallet-fav-toggle');
+    if (favToggle) favToggle.addEventListener('click', function () { state.filterFavouritesOnly = !state.filterFavouritesOnly; renderWallet(); });
+
+    root.querySelectorAll('[data-select-card]').forEach(function (card) {
+      function handleCardActivate() {
+        var clickedId = card.getAttribute('data-select-card');
+        if (state.selectedDocId === clickedId) {
+          var doc = state.documents.find(function (d) { return d.docId === clickedId; });
+          if (doc && doc.wrappedDekJson) openDocumentViewerModal(doc, 0);
+        } else {
+          state.selectedDocId = clickedId;
+          renderWallet();
+        }
+      }
+      card.addEventListener('click', handleCardActivate);
+      card.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          handleCardActivate();
+        }
+      });
+    });
+  }
+
+  async function decryptPartFromServer(doc, part, actionMode) {
+    var resp = await gasCall('apiFetchEncryptedDocumentPart', {
+      docId: doc.docId,
+      partId: part.partId,
+      action: actionMode || 'VIEW'
+    });
+    var dek = await FamilyVaultCrypto.unwrapDek(resp.wrappedDekJson || doc.wrappedDekJson, state.vaultKeys.privateKey, false);
+    var decrypted = await FamilyVaultCrypto.decryptDocumentPart(
+      dek,
+      resp.ciphertextBase64,
+      doc.docId,
+      part.partId,
+      part.role
+    );
+    var details = state.decryptedDetailsCache[doc.docId] || await FamilyVaultCrypto.decryptJsonDetails(dek, doc.encryptedDetailsJson, doc.docId);
+    var partMeta = (details.partsMeta && details.partsMeta[part.partId]) || {};
+    if (partMeta.plaintextSha256 && partMeta.plaintextSha256 !== decrypted.plaintextSha256) {
+      throw new Error('Plaintext SHA-256 verification failed after decryption!');
+    }
+    return {
+      bytes: decrypted.plainBytes,
+      mimeType: partMeta.mimeType || 'application/octet-stream',
+      originalName: partMeta.originalName || (doc.docName + '_' + part.label),
+      plaintextSha256: decrypted.plaintextSha256
+    };
+  }
+
+  async function openDocumentViewerModal(doc, initialPartIdx) {
+    var parts = doc.parts || [];
+    var startIdx = Math.max(0, Math.min(parts.length - 1, initialPartIdx || 0));
+    var container = document.createElement('div');
+    container.innerHTML =
+      '<div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px;" id="viewer-tabs"></div>' +
+      '<div id="viewer-stage" style="min-height:280px; border-radius:14px; background:var(--fv-surface-soft); border:1px solid var(--fv-border); display:flex; align-items:center; justify-content:center; padding:12px; overflow:hidden;">' +
+        '<p style="color:var(--fv-ink-muted);">Fetching encrypted blob &amp; decrypting in browser...</p>' +
+      '</div>' +
+      '<div id="viewer-meta" style="margin-top:12px; font-size:12.5px; color:var(--fv-ink-muted);"></div>';
+
+    openModal('Encrypted Preview — ' + doc.docName, container);
+
+    var tabsEl = container.querySelector('#viewer-tabs');
+    var stageEl = container.querySelector('#viewer-stage');
+    var metaEl = container.querySelector('#viewer-meta');
+
+    async function showPart(part) {
+      stageEl.innerHTML = '<p style="color:var(--fv-ink-muted);">Verifying Drive SHA-256 and decrypting ' + escapeHtml(part.label) + '...</p>';
+      try {
+        var res = await decryptPartFromServer(doc, part, 'VIEW');
+        var blob = new Blob([res.bytes], { type: res.mimeType });
+        var url = URL.createObjectURL(blob);
+        state.activeObjectUrls.push(url);
+
+        if (res.mimeType === 'application/pdf') {
+          stageEl.innerHTML = '<iframe title="PDF Preview" src="' + url + '" style="width:100%; height:480px; border:none; border-radius:10px; background:#fff;"></iframe>';
+        } else {
+          stageEl.innerHTML = '<img src="' + url + '" alt="' + escapeHtml(part.label) + '" style="max-width:100%; max-height:520px; border-radius:10px; object-fit:contain;">';
+        }
+        metaEl.innerHTML = 'Integrity Verified • Ciphertext SHA-256: <span class="fv-mono">' + escapeHtml(part.ciphertextSha256.slice(0, 16)) + '...</span> • Plaintext SHA-256: <span class="fv-mono">' + escapeHtml(res.plaintextSha256.slice(0, 16)) + '...</span>';
+      } catch (err) {
+        stageEl.innerHTML = '<div class="fv-alert fv-alert-danger">' + escapeHtml(err.message) + '</div>';
+      }
+    }
+
+    for (var i = 0; i < parts.length; i++) {
+      (function (pt, idx) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'fv-btn fv-btn-sm ' + (idx === startIdx ? 'fv-btn-primary' : 'fv-btn-secondary');
+        b.textContent = pt.label || pt.role;
+        b.addEventListener('click', function () {
+          tabsEl.querySelectorAll('button').forEach(function (x) {
+            x.className = 'fv-btn fv-btn-sm fv-btn-secondary';
+          });
+          b.className = 'fv-btn fv-btn-sm fv-btn-primary';
+          showPart(pt);
+        });
+        tabsEl.appendChild(b);
+      })(parts[i], i);
+    }
+
+    if (parts.length > 0) showPart(parts[startIdx]);
+  }
+
+  async function downloadDecryptedDocument(doc) {
+    var parts = doc.parts || [];
+    if (parts.length === 0) return;
+    showToast('Decrypting ' + parts.length + ' part(s) for download...');
+    try {
+      for (var i = 0; i < parts.length; i++) {
+        var res = await decryptPartFromServer(doc, parts[i], 'DOWNLOAD');
+        var blob = new Blob([res.bytes], { type: res.mimeType });
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = res.originalName;
+        a.click();
+        setTimeout((function (u) { return function () { URL.revokeObjectURL(u); }; })(url), 2500);
+      }
+      showToast('Decrypted download complete.');
+    } catch (err) {
+      showToast('Download failed: ' + err.message, true);
+    }
+  }
+
+  async function openEditDocumentModal(doc) {
+    if (!state.decryptedDetailsCache[doc.docId] && doc.wrappedDekJson && state.vaultKeys) {
+      try {
+        var preDek = await FamilyVaultCrypto.unwrapDek(doc.wrappedDekJson, state.vaultKeys.privateKey, false);
+        state.decryptedDetailsCache[doc.docId] = await FamilyVaultCrypto.decryptJsonDetails(preDek, doc.encryptedDetailsJson, doc.docId);
+      } catch (e) {}
+    }
+    var det = state.decryptedDetailsCache[doc.docId] || {};
+    var catOptions = '';
+    for (var i = 0; i < state.categories.length; i++) {
+      var c = state.categories[i];
+      catOptions += '<option value="' + escapeHtml(c.categoryId) + '"' + (c.categoryId === doc.categoryId ? ' selected' : '') + '>' + escapeHtml(c.name) + '</option>';
+    }
+
+    var formHtml =
+      '<form id="edit-doc-form" class="fv-form-grid">' +
+        '<div class="fv-field"><label class="fv-label" for="ed-name">Document Name</label><input id="ed-name" class="fv-input" required value="' + escapeHtml(doc.docName) + '"></div>' +
+        '<div class="fv-field"><label class="fv-label" for="ed-cat">Category</label><select id="ed-cat" class="fv-select">' + catOptions + '</select></div>' +
+        '<div class="fv-form-grid fv-form-grid-2">' +
+          '<div class="fv-field"><label class="fv-label" for="ed-issue">Issue Date</label><input id="ed-issue" type="date" class="fv-input" value="' + escapeHtml(doc.issueDate) + '"></div>' +
+          '<div class="fv-field"><label class="fv-label" for="ed-exp">Expiry Date</label><input id="ed-exp" type="date" class="fv-input" value="' + escapeHtml(doc.expiryDate) + '"></div>' +
+        '</div>' +
+        '<div class="fv-field"><label class="fv-label" for="ed-num">Document Number (optional, encrypted)</label><input id="ed-num" class="fv-input fv-mono" value="' + escapeHtml(det.documentNumber || '') + '"></div>' +
+        '<div class="fv-field"><label class="fv-label" for="ed-notes">Notes (optional, encrypted)</label><textarea id="ed-notes" rows="3" class="fv-textarea">' + escapeHtml(det.notes || '') + '</textarea></div>' +
+        '<div style="display:flex; flex-wrap:wrap; gap:8px; justify-content:space-between; align-items:center; padding-top:8px; border-top:1px solid var(--fv-border);">' +
+          '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" id="ed-rotate-btn">Rotate DEK &amp; Re-encrypt</button>' +
+          '<button type="submit" class="fv-btn fv-btn-primary" id="ed-save-btn">Save Changes</button>' +
+        '</div>' +
+      '</form>';
+
+    openModal('Edit Document — ' + doc.docName, formHtml, function (body) {
+      body.querySelector('#edit-doc-form').addEventListener('submit', async function (e) {
+        e.preventDefault();
+        var btn = body.querySelector('#ed-save-btn');
+        btn.disabled = true;
+        try {
+          var dek = await FamilyVaultCrypto.unwrapDek(doc.wrappedDekJson, state.vaultKeys.privateKey, false);
+          var nextDetails = Object.assign({}, det, {
+            documentNumber: body.querySelector('#ed-num').value.trim(),
+            notes: body.querySelector('#ed-notes').value.trim()
+          });
+          var encryptedDetailsJson = await FamilyVaultCrypto.encryptJsonDetails(dek, nextDetails, doc.docId);
+          await gasCall('apiUpdateDocument', {
+            docId: doc.docId,
+            docName: body.querySelector('#ed-name').value.trim(),
+            categoryId: body.querySelector('#ed-cat').value,
+            issueDate: body.querySelector('#ed-issue').value,
+            expiryDate: body.querySelector('#ed-exp').value,
+            encryptedDetailsJson: encryptedDetailsJson
+          });
+          showToast('Encrypted document metadata updated.');
+          closeModal();
+          await refreshBootstrapData();
+        } catch (err) {
+          showToast(err.message, true);
+          btn.disabled = false;
+        }
+      });
+
+      body.querySelector('#ed-rotate-btn').addEventListener('click', async function () {
+        if (!confirm('Generate a brand-new AES-256-GCM key (DEK), re-encrypt all pages, wrap only for currently active authorized members, and retire old encrypted Drive blobs?')) return;
+        var rbtn = body.querySelector('#ed-rotate-btn');
+        rbtn.disabled = true;
+        rbtn.textContent = 'Rotating key & re-encrypting...';
+        try {
+          await rotateDocumentDekFlow(doc);
+          showToast('DEK rotated and all pages re-encrypted with fresh IVs.');
+          closeModal();
+          await refreshBootstrapData();
+        } catch (err) {
+          showToast('Key rotation failed: ' + err.message, true);
+          rbtn.disabled = false;
+          rbtn.textContent = 'Rotate DEK & Re-encrypt';
+        }
+      });
+    });
+  }
+
+  async function rotateDocumentDekFlow(doc) {
+    var parts = doc.parts || [];
+    var oldDek = await FamilyVaultCrypto.unwrapDek(doc.wrappedDekJson, state.vaultKeys.privateKey, false);
+    var oldDetails = await FamilyVaultCrypto.decryptJsonDetails(oldDek, doc.encryptedDetailsJson, doc.docId);
+
+    var newDek = await FamilyVaultCrypto.generateDocumentDek();
+    var newParts = [];
+    for (var i = 0; i < parts.length; i++) {
+      var pt = parts[i];
+      var fetched = await gasCall('apiFetchEncryptedDocumentPart', { docId: doc.docId, partId: pt.partId, action: 'VIEW' });
+      var dec = await FamilyVaultCrypto.decryptDocumentPart(oldDek, fetched.ciphertextBase64, doc.docId, pt.partId, pt.role);
+      var reEnc = await FamilyVaultCrypto.encryptDocumentPart(newDek, dec.plainBytes, doc.docId, pt.partId, pt.role);
+      var uploaded = await gasCall('apiUploadDocumentPart', {
+        docId: doc.docId,
+        partId: pt.partId,
+        role: pt.role,
+        label: pt.label,
+        encryptedBase64: reEnc.encryptedBase64,
+        ciphertextSha256: reEnc.ciphertextSha256
+      });
+      newParts.push(uploaded);
+    }
+
+    var newEncryptedDetails = await FamilyVaultCrypto.encryptJsonDetails(newDek, oldDetails, doc.docId);
+    var wrappedDeks = await buildWrappedDeksForWallet(newDek, doc.walletMemberId, Number(doc.keyVersion || 1) + 1);
+    await gasCall('apiRotateDocumentEncryption', {
+      docId: doc.docId,
+      newParts: newParts,
+      encryptedDetailsJson: newEncryptedDetails,
+      wrappedDeks: wrappedDeks
+    });
+  }
+
+  async function buildWrappedDeksForWallet(dekKey, walletMemberId, keyVersion) {
+    var wrappedDeks = [];
+    var seen = {};
+    for (var i = 0; i < state.wrapRecipients.length; i++) {
+      var rec = state.wrapRecipients[i];
+      if (!rec.publicKeyJwk || seen[rec.memberId]) continue;
+      if (rec.role === 'OWNER' || (rec.walletIds && rec.walletIds.indexOf(walletMemberId) !== -1)) {
+        seen[rec.memberId] = true;
+        var wrapped = await FamilyVaultCrypto.wrapDekForRecipient(dekKey, rec.publicKeyJwk, state.currentUser.memberId, keyVersion || 1);
+        wrappedDeks.push({ memberId: rec.memberId, wrappedDekJson: wrapped });
+      }
+    }
+    if (!seen[state.currentUser.memberId] && state.currentUser.publicKeyJwk) {
+      var selfWrapped = await FamilyVaultCrypto.wrapDekForRecipient(dekKey, state.currentUser.publicKeyJwk, state.currentUser.memberId, keyVersion || 1);
+      wrappedDeks.push({ memberId: state.currentUser.memberId, wrappedDekJson: selfWrapped });
+    }
+    return wrappedDeks;
+  }
+
+  // ==================== VIEW 3: ADD DOCUMENT ====================
+  function renderAddDocument() {
+    var root = el('view-add');
+    var uploadable = getUploadableWallets();
+    if (uploadable.length === 0) {
+      root.innerHTML = '<div class="fv-alert fv-alert-warning">You do not have upload permission on any family wallet.</div>';
+      return;
+    }
+
+    var memberOpts = '';
+    for (var i = 0; i < uploadable.length; i++) {
+      var m = uploadable[i];
+      memberOpts += '<option value="' + escapeHtml(m.memberId) + '"' + (m.memberId === state.selectedWalletId ? ' selected' : '') + '>' + escapeHtml(m.displayName) + ' (' + escapeHtml(m.relationshipLabel || m.role) + ')</option>';
+    }
+    var catOpts = '';
+    for (var c = 0; c < state.categories.length; c++) {
+      catOpts += '<option value="' + escapeHtml(state.categories[c].categoryId) + '">' + escapeHtml(state.categories[c].name) + '</option>';
+    }
+
+    root.innerHTML =
+      '<div class="fv-page-head">' +
+        '<div><h1 class="fv-page-title">Add Encrypted Document</h1><p class="fv-page-sub">Supports PDF, JPG, JPEG, and PNG. Files are encrypted client-side before upload.</p></div>' +
+      '</div>' +
+      '<div class="fv-panel">' +
+        '<form id="add-doc-form" class="fv-form-grid">' +
+          '<div class="fv-form-grid fv-form-grid-2">' +
+            '<div class="fv-field"><label class="fv-label" for="add-member">Family Member Wallet</label><select id="add-member" class="fv-select">' + memberOpts + '</select></div>' +
+            '<div class="fv-field"><label class="fv-label" for="add-cat">Document Category</label><select id="add-cat" class="fv-select">' + catOpts + '</select></div>' +
+          '</div>' +
+          '<div class="fv-form-grid fv-form-grid-2">' +
+            '<div class="fv-field"><label class="fv-label" for="add-name">Document Name *</label><input id="add-name" class="fv-input" required placeholder="e.g., Passport, Driver License, Health Card"></div>' +
+            '<div class="fv-field"><label class="fv-label" for="add-number">Document Number (optional — encrypted)</label><input id="add-number" class="fv-input fv-mono" placeholder="Optional"></div>' +
+          '</div>' +
+          '<div class="fv-form-grid fv-form-grid-2">' +
+            '<div class="fv-field"><label class="fv-label" for="add-issue">Issue Date (optional)</label><input id="add-issue" type="date" class="fv-input"></div>' +
+            '<div class="fv-field"><label class="fv-label" for="add-expiry">Expiry Date (optional)</label><input id="add-expiry" type="date" class="fv-input"></div>' +
+          '</div>' +
+          '<div class="fv-form-grid fv-form-grid-2">' +
+            '<div class="fv-field"><label class="fv-label" for="add-front">Front-Side Document * (PDF/JPG/PNG)</label><input id="add-front" type="file" accept=".pdf,.jpg,.jpeg,.png" class="fv-input" required></div>' +
+            '<div class="fv-field"><label class="fv-label" for="add-back">Back-Side Document (optional)</label><input id="add-back" type="file" accept=".pdf,.jpg,.jpeg,.png" class="fv-input"></div>' +
+          '</div>' +
+          '<div class="fv-field"><label class="fv-label" for="add-pages">Additional Pages (optional, multiple files)</label><input id="add-pages" type="file" multiple accept=".pdf,.jpg,.jpeg,.png" class="fv-input"></div>' +
+          '<div class="fv-field"><label class="fv-label" for="add-notes">Notes (optional — encrypted)</label><textarea id="add-notes" rows="2" class="fv-textarea" placeholder="Encrypted private notes..."></textarea></div>' +
+          '<div id="add-progress-box" class="hidden" style="display:flex; flex-direction:column; gap:8px; padding:14px; border-radius:14px; background:var(--fv-surface-soft);">' +
+            '<div style="display:flex; justify-content:space-between; font-size:13px;"><strong id="add-progress-label">Preparing...</strong><span id="add-progress-pct" class="fv-mono">0%</span></div>' +
+            '<div class="fv-progress-track"><div class="fv-progress-fill" id="add-progress-fill"></div></div>' +
+          '</div>' +
+          '<div id="add-status-msg" class="hidden"></div>' +
+          '<div style="display:flex; gap:10px; flex-wrap:wrap;">' +
+            '<button type="submit" class="fv-btn fv-btn-primary" id="add-submit-btn"><span class="material-symbols-outlined">encrypted</span> Encrypt &amp; Upload Document</button>' +
+            '<button type="button" class="fv-btn fv-btn-secondary hidden" id="add-retry-btn">Retry Failed Upload</button>' +
+            '<button type="button" class="fv-btn fv-btn-danger hidden" id="add-abort-btn">Cancel Pending Upload</button>' +
+          '</div>' +
+        '</form>' +
+      '</div>';
+
+    var form = el('add-doc-form');
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      runDocumentUploadPipeline(false);
+    });
+    el('add-retry-btn').addEventListener('click', function () {
+      runDocumentUploadPipeline(true);
+    });
+    el('add-abort-btn').addEventListener('click', async function () {
+      if (!state.pendingUploadState) return;
+      try {
+        await gasCall('apiAbortDocumentUpload', { docId: state.pendingUploadState.docId });
+      } catch (e) {}
+      state.pendingUploadState = null;
+      el('add-retry-btn').classList.add('hidden');
+      el('add-abort-btn').classList.add('hidden');
+      el('add-progress-box').classList.add('hidden');
+      el('add-status-msg').className = 'hidden';
+      el('add-submit-btn').disabled = false;
+      showToast('Pending upload cleaned up.');
+    });
+  }
+
+  async function runDocumentUploadPipeline(isRetry) {
+    var statusBox = el('add-status-msg');
+    var progBox = el('add-progress-box');
+    var progLabel = el('add-progress-label');
+    var progPct = el('add-progress-pct');
+    var progFill = el('add-progress-fill');
+    var submitBtn = el('add-submit-btn');
+    var retryBtn = el('add-retry-btn');
+    var abortBtn = el('add-abort-btn');
+
+    function setProgress(pct, label) {
+      progBox.classList.remove('hidden');
+      progLabel.textContent = label;
+      progPct.textContent = pct + '%';
+      progFill.style.width = pct + '%';
+    }
+
+    statusBox.className = 'hidden';
+    retryBtn.classList.add('hidden');
+    if (abortBtn) abortBtn.classList.add('hidden');
+    submitBtn.disabled = true;
+
+    try {
+      var session = isRetry ? state.pendingUploadState : null;
+      if (!session) {
+        var walletMemberId = el('add-member').value;
+        var categoryId = el('add-cat').value;
+        var docName = el('add-name').value.trim();
+        var docNumber = el('add-number').value.trim();
+        var issueDate = el('add-issue').value;
+        var expiryDate = el('add-expiry').value;
+        var notes = el('add-notes').value.trim();
+        var frontFile = el('add-front').files[0];
+        var backFile = el('add-back').files[0];
+        var extraFiles = Array.from(el('add-pages').files || []);
+
+        if (!frontFile) throw new Error('Front-side document upload is required.');
+        setProgress(8, 'Validating binary file signatures (PDF/JPG/PNG)...');
+
+        var rawParts = [{ role: 'front', label: 'Front', file: frontFile }];
+        if (backFile) rawParts.push({ role: 'back', label: 'Back', file: backFile });
+        for (var p = 0; p < extraFiles.length; p++) {
+          rawParts.push({ role: 'page', label: 'Page ' + (p + 1), file: extraFiles[p] });
+        }
+
+        var validatedParts = [];
+        for (var v = 0; v < rawParts.length; v++) {
+          var checked = await FamilyVaultCrypto.validateFileMagicAndType(rawParts[v].file);
+          validatedParts.push({
+            partId: 'part_' + (v + 1) + '_' + Math.random().toString(36).slice(2, 8),
+            role: rawParts[v].role,
+            label: rawParts[v].label,
+            checked: checked
+          });
+        }
+
+        var frontPlainSha = await FamilyVaultCrypto.sha256Hex(validatedParts[0].checked.bytes);
+        var dedupTag = state.vaultKeys.dedupKey
+          ? await FamilyVaultCrypto.computeDedupTag(state.vaultKeys.dedupKey, frontPlainSha)
+          : '';
+
+        setProgress(18, 'Checking duplicate uploads & creating secure session...');
+        var beginRes = await gasCall('apiBeginDocumentUpload', {
+          walletMemberId: walletMemberId,
+          categoryId: categoryId,
+          docName: docName,
+          issueDate: issueDate,
+          expiryDate: expiryDate,
+          dedupTag: dedupTag,
+          allowDuplicate: false
+        });
+
+        if (beginRes.duplicateDetected) {
+          var proceed = confirm(
+            'A matching document ("' + beginRes.existingDocument.docName + '" uploaded ' +
+            formatShortDate(beginRes.existingDocument.createdAt) +
+            ') already exists in this wallet. Upload anyway?'
+          );
+          if (!proceed) {
+            progBox.classList.add('hidden');
+            submitBtn.disabled = false;
+            return;
+          }
+          beginRes = await gasCall('apiBeginDocumentUpload', {
+            walletMemberId: walletMemberId,
+            categoryId: categoryId,
+            docName: docName,
+            issueDate: issueDate,
+            expiryDate: expiryDate,
+            dedupTag: dedupTag,
+            allowDuplicate: true
+          });
+        }
+
+        var docId = beginRes.docId;
+        var dek = await FamilyVaultCrypto.generateDocumentDek();
+        var partsMeta = {};
+        for (var pm = 0; pm < validatedParts.length; pm++) {
+          partsMeta[validatedParts[pm].partId] = {
+            mimeType: validatedParts[pm].checked.mimeType,
+            originalName: validatedParts[pm].checked.originalName
+          };
+        }
+
+        session = {
+          docId: docId,
+          walletMemberId: walletMemberId,
+          dek: dek,
+          docNumber: docNumber,
+          notes: notes,
+          partsMeta: partsMeta,
+          validatedParts: validatedParts,
+          uploadedParts: []
+        };
+        state.pendingUploadState = session;
+      }
+
+      // Encrypt & upload any parts not yet uploaded & verified
+      var total = session.validatedParts.length;
+      for (var i = session.uploadedParts.length; i < total; i++) {
+        var item = session.validatedParts[i];
+        var basePct = 25 + Math.round((i / total) * 60);
+        setProgress(basePct, 'Encrypting ' + item.label + ' with AES-256-GCM...');
+        var enc = await FamilyVaultCrypto.encryptDocumentPart(session.dek, item.checked.bytes, session.docId, item.partId, item.role);
+        session.partsMeta[item.partId].plaintextSha256 = enc.plaintextSha256;
+
+        setProgress(basePct + Math.round(30 / total), 'Uploading & verifying ' + item.label + ' in Drive...');
+        var upRes = await gasCall('apiUploadDocumentPart', {
+          docId: session.docId,
+          partId: item.partId,
+          role: item.role,
+          label: item.label,
+          encryptedBase64: enc.encryptedBase64,
+          ciphertextSha256: enc.ciphertextSha256
+        });
+        session.uploadedParts.push(upRes);
+      }
+
+      setProgress(90, 'Wrapping document key with RSA-OAEP & verifying metadata...');
+      var encryptedDetailsJson = await FamilyVaultCrypto.encryptJsonDetails(session.dek, {
+        documentNumber: session.docNumber,
+        notes: session.notes,
+        partsMeta: session.partsMeta
+      }, session.docId);
+
+      var wrappedDeks = await buildWrappedDeksForWallet(session.dek, session.walletMemberId, 1);
+
+      var finalRes = await gasCall('apiFinalizeDocumentUpload', {
+        docId: session.docId,
+        parts: session.uploadedParts,
+        encryptedDetailsJson: encryptedDetailsJson,
+        wrappedDeks: wrappedDeks
+      });
+
+      state.pendingUploadState = null;
+      setProgress(100, 'Verified & saved to private Drive!');
+      statusBox.className = 'fv-alert fv-alert-info';
+      statusBox.innerHTML = '<span class="material-symbols-outlined">check_circle</span><div>Document verified (' + finalRes.verifiedPartCount + ' encrypted blob(s)) and added to wallet.</div>';
+      showToast('Document encrypted, saved, and SHA-256 verified.');
+      await refreshBootstrapData();
+      state.selectedWalletId = session.walletMemberId;
+      state.selectedDocId = session.docId;
+      setActiveView('wallet');
+    } catch (err) {
+      statusBox.className = 'fv-alert fv-alert-danger';
+      statusBox.innerHTML = '<span class="material-symbols-outlined">error</span><div><strong>Upload Not Verified:</strong> ' + escapeHtml(err.message) + '</div>';
+      if (state.pendingUploadState) {
+        retryBtn.classList.remove('hidden');
+        if (abortBtn) abortBtn.classList.remove('hidden');
+      }
+      submitBtn.disabled = false;
+    }
+  }
+
+  // ==================== VIEW 4: FAMILY, PERMISSIONS, WHATSAPP INVITES & CATEGORIES ====================
+  function renderFamily() {
+    var root = el('view-family');
+    var isOwner = state.currentUser.role === 'OWNER';
+
+    var html =
+      '<div class="fv-page-head">' +
+        '<div><h1 class="fv-page-title">Family, Permissions &amp; Invitations</h1><p class="fv-page-sub">Manage member profiles, granular wallet access, WhatsApp invitations, and categories.</p></div>' +
+        (isOwner ? '<div style="display:flex; gap:8px; flex-wrap:wrap;">' +
+          '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" id="fam-cats-btn">Manage Categories</button>' +
+          '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" id="fam-add-btn"><span class="material-symbols-outlined" style="font-size:17px;">person_add</span> Add Member</button>' +
+          '<button type="button" class="fv-btn fv-btn-whatsapp fv-btn-sm" id="fam-invite-btn"><span class="material-symbols-outlined" style="font-size:17px;">share</span> Share with Family (WhatsApp)</button>' +
+        '</div>' : '') +
+      '</div>';
+
+    // Members Table/Cards
+    html += '<div class="fv-panel" style="margin-bottom:20px;">' +
+      '<h2 style="font-size:18px; margin-bottom:14px;">Family Members &amp; Wallet Access</h2>' +
+      '<div style="display:flex; flex-direction:column; gap:12px;">';
+
+    for (var i = 0; i < state.members.length; i++) {
+      var m = state.members[i];
+      var avId = 'fam-av-' + m.memberId;
+      html +=
+        '<div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; padding:14px; border:1px solid var(--fv-border); border-radius:14px;">' +
+          '<div style="display:flex; align-items:center; gap:12px;">' +
+            '<div class="fv-avatar" id="' + avId + '">' + escapeHtml(getInitials(m.displayName)) + '</div>' +
+            '<div>' +
+              '<div style="font-weight:700; font-size:15.5px;">' + escapeHtml(m.displayName) + ' <span class="fv-badge ' + (m.status === 'ACTIVE' ? 'fv-badge-emerald' : (m.status === 'REVOKED' ? 'fv-badge-danger' : 'fv-badge-warning')) + '">' + escapeHtml(m.status) + '</span></div>' +
+              '<div style="font-size:12.5px; color:var(--fv-ink-muted);">' + escapeHtml(m.relationshipLabel) + ' • ' + escapeHtml(m.role) + (m.email ? ' • ' + escapeHtml(m.email) : ' • Managed profile (no login)') + '</div>' +
+            '</div>' +
+          '</div>' +
+          (isOwner ? '<div style="display:flex; flex-wrap:wrap; gap:6px;">' +
+            '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" data-edit-member="' + escapeHtml(m.memberId) + '">Edit Profile</button>' +
+            (m.role !== 'OWNER' && m.status !== 'REVOKED' ? '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" data-perms-member="' + escapeHtml(m.memberId) + '">Wallet Permissions</button>' : '') +
+            (m.role !== 'OWNER' && m.status !== 'REVOKED' ? '<button type="button" class="fv-btn fv-btn-whatsapp fv-btn-sm" data-invite-member="' + escapeHtml(m.memberId) + '">Invite</button>' : '') +
+            (m.role !== 'OWNER' && m.status !== 'REVOKED' ? '<button type="button" class="fv-btn fv-btn-danger fv-btn-sm" data-revoke-member="' + escapeHtml(m.memberId) + '">Revoke</button>' : '') +
+            (m.role !== 'OWNER' ? '<button type="button" class="fv-btn fv-btn-danger fv-btn-sm" data-remove-member="' + escapeHtml(m.memberId) + '">Remove</button>' : '') +
+          '</div>' : '') +
+        '</div>';
+    }
+    html += '</div></div>';
+
+    // Invitations History (Owner only)
+    if (isOwner && state.ownerExtras) {
+      var invites = state.ownerExtras.invitations || [];
+      html += '<div class="fv-panel">' +
+        '<h2 style="font-size:18px; margin-bottom:8px;">Family Invitations</h2>' +
+        '<div class="fv-alert fv-alert-info" style="margin-bottom:14px;"><span class="material-symbols-outlined">info</span><div><strong>Security Notice:</strong> WhatsApp click-to-chat opens a prefilled share message only—it does not verify phone ownership or send OTPs. Each invitation link is random, single-use, expiring, revocable, and requires the recipient to authenticate with their matching Google email.</div></div>';
+
+      if (invites.length === 0) {
+        html += '<p style="font-size:13.5px; color:var(--fv-ink-muted);">No invitations generated yet.</p>';
+      } else {
+        html += '<div class="fv-table-wrap"><table class="fv-table"><thead><tr><th>Name</th><th>Google Email</th><th>Phone</th><th>Role</th><th>Status</th><th>Expires</th><th>Action</th></tr></thead><tbody>';
+        for (var j = 0; j < invites.length; j++) {
+          var inv = invites[j];
+          html += '<tr>' +
+            '<td>' + escapeHtml(inv.invitedName) + '</td>' +
+            '<td>' + escapeHtml(inv.invitedEmail) + '</td>' +
+            '<td class="fv-mono">' + escapeHtml(inv.phoneE164) + '</td>' +
+            '<td>' + escapeHtml(inv.role) + '</td>' +
+            '<td><span class="fv-badge ' + (inv.status === 'PENDING' ? 'fv-badge-warning' : (inv.status === 'ACCEPTED' ? 'fv-badge-emerald' : 'fv-badge-danger')) + '">' + escapeHtml(inv.status) + '</span></td>' +
+            '<td>' + formatShortDate(inv.expiresAt) + '</td>' +
+            '<td>' + (inv.status === 'PENDING' ? '<button type="button" class="fv-btn fv-btn-danger fv-btn-sm" data-revoke-invite="' + escapeHtml(inv.inviteId) + '">Revoke</button>' : '—') + '</td>' +
+          '</tr>';
+        }
+        html += '</tbody></table></div>';
+      }
+      html += '</div>';
+    }
+
+    root.innerHTML = html;
+
+    for (var av = 0; av < state.members.length; av++) {
+      loadAvatarInto(state.members[av].memberId, 'fam-av-' + state.members[av].memberId);
+    }
+
+    if (isOwner) {
+      el('fam-add-btn').addEventListener('click', function () { openMemberFormModal(null); });
+      el('fam-invite-btn').addEventListener('click', function () { openWhatsAppInviteModal(null); });
+      el('fam-cats-btn').addEventListener('click', openCategoriesModal);
+
+      root.querySelectorAll('[data-edit-member]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          openMemberFormModal(getMemberById(btn.getAttribute('data-edit-member')));
+        });
+      });
+      root.querySelectorAll('[data-perms-member]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          openWalletPermissionsModal(getMemberById(btn.getAttribute('data-perms-member')));
+        });
+      });
+      root.querySelectorAll('[data-invite-member]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          openWhatsAppInviteModal(getMemberById(btn.getAttribute('data-invite-member')));
+        });
+      });
+      root.querySelectorAll('[data-revoke-member]').forEach(function (btn) {
+        btn.addEventListener('click', async function () {
+          var target = getMemberById(btn.getAttribute('data-revoke-member'));
+          if (!target) return;
+          if (!confirm('Revoke all vault access for ' + target.displayName + '? This removes all wallet & wrapped DEK permissions immediately. Note: For sensitive documents this user previously viewed, rotate DEKs after revocation.')) return;
+          try {
+            await gasCall('apiManageMember', { action: 'REVOKE', memberId: target.memberId });
+            showToast('Member access revoked. Remember to rotate DEKs on sensitive shared documents.');
+            await refreshBootstrapData();
+          } catch (err) { showToast(err.message, true); }
+        });
+      });
+      root.querySelectorAll('[data-remove-member]').forEach(function (btn) {
+        btn.addEventListener('click', async function () {
+          var target = getMemberById(btn.getAttribute('data-remove-member'));
+          if (!target) return;
+          var docCount = state.documents.filter(function (d) { return d.walletMemberId === target.memberId; }).length;
+          var msg = docCount > 0
+            ? ('Permanently REMOVE ' + target.displayName + ' and trash all ' + docCount + ' encrypted document(s) in their wallet?')
+            : ('Permanently REMOVE ' + target.displayName + ' from Family Vault?');
+          if (!confirm(msg)) return;
+          try {
+            await gasCall('apiManageMember', { action: 'REMOVE', memberId: target.memberId, deleteWalletDocs: docCount > 0 });
+            showToast('Family member removed cleanly.');
+            await refreshBootstrapData();
+          } catch (err) { showToast(err.message, true); }
+        });
+      });
+      root.querySelectorAll('[data-revoke-invite]').forEach(function (btn) {
+        btn.addEventListener('click', async function () {
+          try {
+            await gasCall('apiRevokeInvitation', { inviteId: btn.getAttribute('data-revoke-invite') });
+            showToast('Pending invitation revoked.');
+            await refreshBootstrapData();
+          } catch (err) { showToast(err.message, true); }
+        });
+      });
+    }
+  }
+
+  function resizeAvatarToJpegBase64(file) {
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function (ev) {
+        var img = new Image();
+        img.onload = function () {
+          var max = 240;
+          var w = img.width;
+          var h = img.height;
+          if (w > max || h > max) {
+            if (w > h) { h = Math.round((h * max) / w); w = max; }
+            else { w = Math.round((w * max) / h); h = max; }
+          }
+          var canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+          var dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+          resolve({ base64: dataUrl.split(',')[1], mimeType: 'image/jpeg' });
+        };
+        img.onerror = function () { reject(new Error('Invalid profile image.')); };
+        img.src = ev.target.result;
+      };
+      reader.onerror = function () { reject(new Error('Could not read profile image.')); };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function openMemberFormModal(existing) {
+    var isEdit = !!existing;
+    var isOwnerTarget = isEdit && existing.role === 'OWNER';
+    var html =
+      '<form id="mem-form" class="fv-form-grid">' +
+        '<div class="fv-form-grid fv-form-grid-2">' +
+          '<div class="fv-field"><label class="fv-label" for="mf-name">Display Name *</label><input id="mf-name" class="fv-input" required value="' + escapeHtml(isEdit ? existing.displayName : '') + '"></div>' +
+          '<div class="fv-field"><label class="fv-label" for="mf-rel">Relationship Label</label><input id="mf-rel" class="fv-input" value="' + escapeHtml(isEdit ? existing.relationshipLabel : 'Family') + '" placeholder="Father, Mother, Son..."></div>' +
+        '</div>' +
+        (!isOwnerTarget ? '<div class="fv-form-grid fv-form-grid-2">' +
+          '<div class="fv-field"><label class="fv-label" for="mf-email">Google Email (optional for managed wallet)</label><input id="mf-email" type="email" class="fv-input" value="' + escapeHtml(isEdit ? existing.email : '') + '"></div>' +
+          '<div class="fv-field"><label class="fv-label" for="mf-phone">Phone with Country Code</label><input id="mf-phone" class="fv-input fv-mono" value="' + escapeHtml(isEdit ? existing.phoneE164 : '') + '" placeholder="+14155550100"></div>' +
+        '</div>' +
+        '<div class="fv-form-grid fv-form-grid-2">' +
+          '<div class="fv-field"><label class="fv-label" for="mf-role">Role</label><select id="mf-role" class="fv-select"><option value="FAMILY_MEMBER"' + (!isEdit || existing.role === 'FAMILY_MEMBER' ? ' selected' : '') + '>FAMILY_MEMBER</option><option value="VIEWER"' + (isEdit && existing.role === 'VIEWER' ? ' selected' : '') + '>VIEWER</option></select></div>' +
+          '<div class="fv-field"><label class="fv-label" for="mf-upload">Allow Document Upload</label><select id="mf-upload" class="fv-select"><option value="true"' + (!isEdit || existing.canUpload ? ' selected' : '') + '>Yes (when wallet permits)</option><option value="false"' + (isEdit && !existing.canUpload ? ' selected' : '') + '>No (view only)</option></select></div>' +
+        '</div>' : '') +
+        '<div class="fv-field"><label class="fv-label" for="mf-avatar">Profile Photo (optional)</label><input id="mf-avatar" type="file" accept="image/jpeg,image/png,image/webp" class="fv-input"></div>' +
+        '<button type="submit" class="fv-btn fv-btn-primary" id="mf-save-btn">' + (isEdit ? 'Save Profile Changes' : 'Create Family Member') + '</button>' +
+      '</form>';
+
+    openModal(isEdit ? 'Edit Family Member' : 'Add Family Member', html, function (body) {
+      body.querySelector('#mem-form').addEventListener('submit', async function (e) {
+        e.preventDefault();
+        var btn = body.querySelector('#mf-save-btn');
+        btn.disabled = true;
+        try {
+          var payload = {
+            action: isEdit ? 'UPDATE' : 'CREATE',
+            memberId: isEdit ? existing.memberId : undefined,
+            displayName: body.querySelector('#mf-name').value.trim(),
+            relationshipLabel: body.querySelector('#mf-rel').value.trim()
+          };
+          if (!isOwnerTarget) {
+            payload.email = body.querySelector('#mf-email').value.trim();
+            payload.phoneE164 = body.querySelector('#mf-phone').value.trim();
+            payload.role = body.querySelector('#mf-role').value;
+            payload.canUpload = body.querySelector('#mf-upload').value === 'true';
+          }
+          var avatarFile = body.querySelector('#mf-avatar').files[0];
+          if (avatarFile) {
+            var resized = await resizeAvatarToJpegBase64(avatarFile);
+            payload.avatarBase64 = resized.base64;
+            payload.avatarMimeType = resized.mimeType;
+            delete state.avatarCache[isEdit ? existing.memberId : ''];
+          }
+          await gasCall('apiManageMember', payload);
+          showToast(isEdit ? 'Family member updated.' : 'Family member profile created.');
+          closeModal();
+          await refreshBootstrapData();
+        } catch (err) {
+          showToast(err.message, true);
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
+  function openWalletPermissionsModal(member) {
+    if (!member) return;
+    var matrix = (state.ownerExtras && state.ownerExtras.walletAssignmentsMatrix) || [];
+    var currentMap = {};
+    for (var i = 0; i < matrix.length; i++) {
+      if (matrix[i].memberId === member.memberId) currentMap[matrix[i].walletMemberId] = matrix[i];
+    }
+
+    var rowsHtml = '';
+    for (var m = 0; m < state.members.length; m++) {
+      var wm = state.members[m];
+      if (wm.status === 'REVOKED') continue;
+      var cur = currentMap[wm.memberId];
+      var curLevel = cur ? cur.accessLevel : 'NONE';
+      rowsHtml +=
+        '<div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:10px; border:1px solid var(--fv-border); border-radius:12px;">' +
+          '<div><strong>' + escapeHtml(wm.displayName) + '</strong> <span style="font-size:12px; color:var(--fv-ink-muted);">(' + escapeHtml(wm.relationshipLabel) + ')</span></div>' +
+          '<div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">' +
+            '<select class="fv-select" style="width:auto;" data-perm-wallet="' + escapeHtml(wm.memberId) + '">' +
+              '<option value="NONE"' + (curLevel === 'NONE' ? ' selected' : '') + '>No Access</option>' +
+              '<option value="VIEW"' + (curLevel === 'VIEW' ? ' selected' : '') + '>View Only</option>' +
+              (member.role !== 'VIEWER' ? '<option value="EDIT"' + (curLevel === 'EDIT' ? ' selected' : '') + '>Edit &amp; Upload</option>' : '') +
+            '</select>' +
+            '<label style="font-size:12px; display:flex; align-items:center; gap:4px;"><input type="checkbox" data-perm-dl="' + escapeHtml(wm.memberId) + '"' + (!cur || cur.canDownload ? ' checked' : '') + '> Download</label>' +
+          '</div>' +
+        '</div>';
+    }
+
+    var html =
+      '<p style="font-size:13px; color:var(--fv-ink-muted); margin-bottom:12px;">Assign which wallets <strong>' + escapeHtml(member.displayName) + '</strong> (' + escapeHtml(member.role) + ') can access. Members never receive access to other wallets unless explicitly selected here.</p>' +
+      '<form id="perms-form" class="fv-form-grid">' +
+        rowsHtml +
+        '<button type="submit" class="fv-btn fv-btn-primary" id="perms-save-btn">Save Wallet Permissions</button>' +
+      '</form>';
+
+    openModal('Wallet Permissions — ' + member.displayName, html, function (body) {
+      body.querySelector('#perms-form').addEventListener('submit', async function (e) {
+        e.preventDefault();
+        var btn = body.querySelector('#perms-save-btn');
+        btn.disabled = true;
+        var assignments = [];
+        body.querySelectorAll('[data-perm-wallet]').forEach(function (sel) {
+          var wId = sel.getAttribute('data-perm-wallet');
+          if (sel.value !== 'NONE') {
+            var dl = body.querySelector('[data-perm-dl="' + wId + '"]').checked;
+            assignments.push({
+              walletMemberId: wId,
+              accessLevel: sel.value,
+              canDownload: dl,
+              canUpload: sel.value === 'EDIT'
+            });
+          }
+        });
+        try {
+          await gasCall('apiManageMember', {
+            action: 'SET_WALLET_PERMISSIONS',
+            memberId: member.memberId,
+            walletAssignments: assignments
+          });
+          showToast('Wallet permissions updated.');
+          closeModal();
+          await refreshBootstrapData();
+          if (state.pendingKeySync && state.pendingKeySync.length > 0) {
+            await syncPendingWrappedKeys(false);
+          }
+        } catch (err) {
+          showToast(err.message, true);
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
+  function openWhatsAppInviteModal(prefillMember) {
+    var walletCheckboxes = '';
+    for (var i = 0; i < state.members.length; i++) {
+      var m = state.members[i];
+      if (m.status === 'REVOKED') continue;
+      var checked = prefillMember && prefillMember.memberId === m.memberId ? ' checked' : '';
+      walletCheckboxes += '<label style="display:flex; align-items:center; gap:8px; font-size:13px;"><input type="checkbox" value="' + escapeHtml(m.memberId) + '" data-inv-wallet' + checked + '> ' + escapeHtml(m.displayName) + ' (' + escapeHtml(m.relationshipLabel) + ')</label>';
+    }
+
+    var html =
+      '<div class="fv-alert fv-alert-info" style="margin-bottom:14px;"><span class="material-symbols-outlined">lock</span><div>Generates a random, expiring, single-use link without exposing document URLs or encryption keys. Recipient must verify their Google account matching the email below.</div></div>' +
+      '<form id="wa-invite-form" class="fv-form-grid">' +
+        '<div class="fv-form-grid fv-form-grid-2">' +
+          '<div class="fv-field"><label class="fv-label" for="wa-name">Family Member Name *</label><input id="wa-name" class="fv-input" required value="' + escapeHtml(prefillMember ? prefillMember.displayName : '') + '"></div>' +
+          '<div class="fv-field"><label class="fv-label" for="wa-phone">Phone with Country Code *</label><input id="wa-phone" class="fv-input fv-mono" required value="' + escapeHtml(prefillMember ? prefillMember.phoneE164 : '') + '" placeholder="+919876543210"></div>' +
+        '</div>' +
+        '<div class="fv-form-grid fv-form-grid-2">' +
+          '<div class="fv-field"><label class="fv-label" for="wa-email">Verified Google Email *</label><input id="wa-email" type="email" class="fv-input" required value="' + escapeHtml(prefillMember ? prefillMember.email : '') + '" placeholder="member@gmail.com"></div>' +
+          '<div class="fv-field"><label class="fv-label" for="wa-role">Role</label><select id="wa-role" class="fv-select"><option value="FAMILY_MEMBER">FAMILY_MEMBER</option><option value="VIEWER">VIEWER (read-only)</option></select></div>' +
+        '</div>' +
+        '<div class="fv-field"><label class="fv-label" for="wa-exp">Link Expiration</label><select id="wa-exp" class="fv-select"><option value="24">24 Hours</option><option value="48" selected>48 Hours</option><option value="72">72 Hours</option><option value="168">7 Days</option></select></div>' +
+        '<div class="fv-field"><span class="fv-label">Initial Wallet Access (their own wallet is always included)</span><div style="display:flex; flex-direction:column; gap:6px; padding:10px; border:1px solid var(--fv-border); border-radius:12px;">' + walletCheckboxes + '</div></div>' +
+        '<button type="submit" class="fv-btn fv-btn-primary" id="wa-gen-btn">Generate Secure Invitation Link</button>' +
+      '</form>' +
+      '<div id="wa-result-box" class="hidden" style="margin-top:16px; padding:14px; border:1px solid var(--fv-emerald-500); border-radius:14px; background:var(--fv-emerald-50);"></div>';
+
+    openModal('Share with Family — Secure Invitation', html, function (body) {
+      body.querySelector('#wa-invite-form').addEventListener('submit', async function (e) {
+        e.preventDefault();
+        var btn = body.querySelector('#wa-gen-btn');
+        btn.disabled = true;
+        var role = body.querySelector('#wa-role').value;
+        var assignments = [];
+        body.querySelectorAll('[data-inv-wallet]:checked').forEach(function (cb) {
+          assignments.push({
+            walletMemberId: cb.value,
+            accessLevel: role === 'VIEWER' ? 'VIEW' : 'EDIT',
+            canDownload: true,
+            canUpload: role !== 'VIEWER'
+          });
+        });
+
+        try {
+          var res = await gasCall('apiCreateInvitation', {
+            memberId: prefillMember ? prefillMember.memberId : '',
+            displayName: body.querySelector('#wa-name').value.trim(),
+            phoneE164: body.querySelector('#wa-phone').value.trim(),
+            email: body.querySelector('#wa-email').value.trim(),
+            role: role,
+            expiryHours: parseInt(body.querySelector('#wa-exp').value, 10),
+            walletAssignments: assignments
+          });
+
+          var box = body.querySelector('#wa-result-box');
+          box.classList.remove('hidden');
+          box.innerHTML =
+            '<div style="font-weight:700; color:var(--fv-forest-900); margin-bottom:6px;">Single-Use Invitation Ready</div>' +
+            '<div class="fv-mono" style="font-size:12px; word-break:break-all; background:#fff; padding:10px; border-radius:10px; border:1px solid var(--fv-border); margin-bottom:10px;">' + escapeHtml(res.inviteUrl) + '</div>' +
+            '<div style="display:flex; flex-wrap:wrap; gap:8px;">' +
+              '<a class="fv-btn fv-btn-whatsapp fv-btn-sm" target="_blank" rel="noopener noreferrer" href="' + escapeHtml(res.whatsappUrl) + '">Share via WhatsApp</a>' +
+              '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" id="wa-copy-link">Copy Link</button>' +
+            '</div>';
+          box.querySelector('#wa-copy-link').addEventListener('click', function () {
+            if (navigator.clipboard) navigator.clipboard.writeText(res.inviteUrl);
+            showToast('Invitation link copied.');
+          });
+          await refreshBootstrapData();
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
+  function openCategoriesModal() {
+    var html = '<div style="display:flex; flex-direction:column; gap:10px; margin-bottom:16px;" id="cats-list"></div>' +
+      '<form id="cat-add-form" style="display:flex; gap:8px;">' +
+        '<input id="cat-new-name" class="fv-input" required placeholder="New custom category name">' +
+        '<button type="submit" class="fv-btn fv-btn-primary">Add</button>' +
+      '</form>';
+
+    openModal('Manage Document Categories', html, function (body) {
+      function drawList() {
+        var listEl = body.querySelector('#cats-list');
+        listEl.innerHTML = '';
+        for (var i = 0; i < state.categories.length; i++) {
+          (function (cat) {
+            var row = document.createElement('div');
+            row.style.cssText = 'display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; border:1px solid var(--fv-border); border-radius:12px;';
+            row.innerHTML = '<span><strong>' + escapeHtml(cat.name) + '</strong> ' + (cat.isDefault === 'true' ? '<span class="fv-badge fv-badge-neutral">Default</span>' : '<span class="fv-badge fv-badge-emerald">Custom</span>') + '</span>' +
+              '<div style="display:flex; gap:6px;">' +
+                '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" data-rename>Rename</button>' +
+                (cat.isDefault !== 'true' ? '<button type="button" class="fv-btn fv-btn-danger fv-btn-sm" data-del>Delete</button>' : '') +
+              '</div>';
+            row.querySelector('[data-rename]').addEventListener('click', async function () {
+              var next = prompt('Rename category:', cat.name);
+              if (!next || !next.trim()) return;
+              try {
+                await gasCall('apiManageCategory', { action: 'RENAME', categoryId: cat.categoryId, name: next.trim() });
+                await refreshBootstrapData();
+                drawList();
+              } catch (err) { showToast(err.message, true); }
+            });
+            var delBtn = row.querySelector('[data-del]');
+            if (delBtn) {
+              delBtn.addEventListener('click', async function () {
+                if (!confirm('Delete custom category "' + cat.name + '"? Existing documents will move to Other Documents.')) return;
+                try {
+                  await gasCall('apiManageCategory', { action: 'DELETE', categoryId: cat.categoryId });
+                  await refreshBootstrapData();
+                  drawList();
+                } catch (err) { showToast(err.message, true); }
+              });
+            }
+            listEl.appendChild(row);
+          })(state.categories[i]);
+        }
+      }
+      drawList();
+      body.querySelector('#cat-add-form').addEventListener('submit', async function (e) {
+        e.preventDefault();
+        var name = body.querySelector('#cat-new-name').value.trim();
+        if (!name) return;
+        try {
+          await gasCall('apiManageCategory', { action: 'CREATE', name: name });
+          body.querySelector('#cat-new-name').value = '';
+          await refreshBootstrapData();
+          drawList();
+        } catch (err) { showToast(err.message, true); }
+      });
+    });
+  }
+
+  // ==================== VIEW 5: SECURITY, BACKUPS & AUDIT LOG ====================
+  function renderSecurity() {
+    var root = el('view-security');
+    var isOwner = state.currentUser.role === 'OWNER';
+
+    var html =
+      '<div class="fv-page-head">' +
+        '<div><h1 class="fv-page-title">Security, Backups &amp; Audit Log</h1><p class="fv-page-sub">Manage your vault passphrase, session timeout, encrypted Drive backups, and security logs.</p></div>' +
+      '</div>';
+
+    // Personal Key & Session Security
+    html +=
+      '<div class="fv-panel" style="margin-bottom:20px;">' +
+        '<h2 style="font-size:18px; margin-bottom:12px;">Your Cryptographic Identity &amp; Session</h2>' +
+        '<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px; margin-bottom:14px; font-size:13px;">' +
+          '<div style="padding:12px; background:var(--fv-surface-soft); border-radius:12px;"><strong>RSA-OAEP Key Fingerprint</strong><div class="fv-mono" style="font-size:11.5px; word-break:break-all; margin-top:4px;">' + escapeHtml(state.currentUser.keyFingerprint) + '</div></div>' +
+          '<div style="padding:12px; background:var(--fv-surface-soft); border-radius:12px;"><strong>Key Protection</strong><div style="margin-top:4px;">PBKDF2-SHA256 (600,000 iterations) + AES-256-GCM • Key v' + state.currentUser.keyVersion + '</div></div>' +
+        '</div>' +
+        '<div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;">' +
+          '<div style="display:flex; align-items:center; gap:8px;">' +
+            '<label class="fv-label" for="sec-timeout">Idle Session Auto-Lock:</label>' +
+            '<select id="sec-timeout" class="fv-select" style="width:auto;">' +
+              '<option value="60"' + (state.idleTimeoutSec === 60 ? ' selected' : '') + '>1 minute</option>' +
+              '<option value="300"' + (state.idleTimeoutSec === 300 ? ' selected' : '') + '>5 minutes</option>' +
+              '<option value="900"' + (state.idleTimeoutSec === 900 ? ' selected' : '') + '>15 minutes</option>' +
+            '</select>' +
+          '</div>' +
+          '<div style="display:flex; flex-wrap:wrap; gap:8px;">' +
+            '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" id="sec-change-pass-btn">Change Vault Passphrase</button>' +
+            '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" id="sec-lock-now-btn">Lock Vault</button>' +
+            '<button type="button" class="fv-btn fv-btn-danger fv-btn-sm" id="sec-logout-btn">Secure Logout</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+
+    // Backups & Disaster Recovery (Owner)
+    if (isOwner && state.ownerExtras) {
+      var backups = state.ownerExtras.backups || [];
+      html +=
+        '<div class="fv-panel" style="margin-bottom:20px;">' +
+          '<div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:14px;">' +
+            '<div><h2 style="font-size:18px;">Backups &amp; Disaster Recovery</h2><p style="font-size:13px; color:var(--fv-ink-muted);">Archives contain client-side AES-256-GCM encrypted files and SHA-256 verified manifests. No backup system makes data loss mathematically impossible; test restores regularly.</p></div>' +
+            '<div style="display:flex; gap:8px; flex-wrap:wrap;">' +
+              '<button type="button" class="fv-btn fv-btn-primary fv-btn-sm" id="bkp-run-btn">Create Encrypted Backup</button>' +
+              '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" id="bkp-export-btn">Download Client-Sealed Backup</button>' +
+            '</div>' +
+          '</div>' +
+          '<form id="bkp-config-form" style="display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end; padding:12px; background:var(--fv-surface-soft); border-radius:12px; margin-bottom:16px;">' +
+            '<div class="fv-field" style="min-width:160px;"><label class="fv-label" for="bkp-sched">Automated Trigger</label><select id="bkp-sched" class="fv-select"><option value="DAILY"' + (state.ownerExtras.backupSchedule === 'DAILY' ? ' selected' : '') + '>Daily (2:00 AM UTC)</option><option value="WEEKLY"' + (state.ownerExtras.backupSchedule === 'WEEKLY' ? ' selected' : '') + '>Weekly (Sunday)</option><option value="OFF"' + (state.ownerExtras.backupSchedule === 'OFF' ? ' selected' : '') + '>Disabled</option></select></div>' +
+            '<div class="fv-field" style="flex:1; min-width:220px;"><label class="fv-label" for="bkp-sec-folder">Optional Separate Secondary Drive Folder ID</label><input id="bkp-sec-folder" class="fv-input fv-mono" value="' + escapeHtml(state.ownerExtras.secondaryBackupFolderId || '') + '" placeholder="Google Drive Folder ID (separate from primary)"></div>' +
+            '<button type="submit" class="fv-btn fv-btn-secondary fv-btn-sm">Save Backup Settings</button>' +
+          '</form>';
+
+      if (backups.length === 0) {
+        html += '<p style="font-size:13.5px; color:var(--fv-ink-muted); margin-bottom:12px;">No backups created yet. Run your first verified backup now.</p>';
+      } else {
+        html += '<div class="fv-table-wrap" style="margin-bottom:14px;"><table class="fv-table"><thead><tr><th>Date</th><th>Type</th><th>Docs / Blobs</th><th>Archive SHA-256</th><th>Verify</th><th>Restore Test</th><th>Actions</th></tr></thead><tbody>';
+        for (var b = 0; b < backups.length; b++) {
+          var bk = backups[b];
+          html += '<tr>' +
+            '<td>' + formatShortDate(bk.createdAt) + '</td>' +
+            '<td>' + escapeHtml(bk.backupType) + '</td>' +
+            '<td>' + escapeHtml(bk.documentCount) + ' / ' + escapeHtml(bk.partCount) + '</td>' +
+            '<td class="fv-mono" style="font-size:11.5px;">' + escapeHtml(bk.archiveSha256.slice(0, 14)) + '...</td>' +
+            '<td><span class="fv-badge ' + (bk.verificationStatus === 'VERIFIED' ? 'fv-badge-emerald' : 'fv-badge-danger') + '">' + escapeHtml(bk.verificationStatus) + '</span></td>' +
+            '<td><span class="fv-badge ' + (bk.restoreTestStatus === 'PASSED' ? 'fv-badge-emerald' : 'fv-badge-neutral') + '">' + escapeHtml(bk.restoreTestStatus) + '</span></td>' +
+            '<td style="white-space:nowrap; display:flex; gap:6px;">' +
+              '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" data-verify-bkp="' + escapeHtml(bk.backupId) + '">Verify</button>' +
+              '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" data-test-bkp="' + escapeHtml(bk.backupId) + '">Test Restore</button>' +
+              '<button type="button" class="fv-btn fv-btn-danger fv-btn-sm" data-restore-bkp="' + escapeHtml(bk.backupId) + '">Restore</button>' +
+            '</td>' +
+          '</tr>';
+        }
+        html += '</tbody></table></div>';
+      }
+
+      html +=
+        '<details style="font-size:13px; color:var(--fv-ink-muted);">' +
+          '<summary style="cursor:pointer; font-weight:600; color:var(--fv-forest-900);">Recovery Instructions &amp; Consumer OAuth Configuration</summary>' +
+          '<div style="margin-top:10px; display:flex; flex-direction:column; gap:8px;">' +
+            '<p>1. Use <strong>Test Restore</strong> periodically to verify archive integrity and detect missing or corrupted live Drive blobs without altering data.</p>' +
+            '<p>2. Use <strong>Restore</strong> to write and SHA-256 verify missing/damaged encrypted files BEFORE replacing database pointers.</p>' +
+            '<p>3. Keep your offline <code>Recovery Key</code> safe—without either your passphrase or recovery key, restored RSA private keys remain permanently un-decryptable.</p>' +
+            '<div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:6px;">' +
+              '<input id="sec-oauth-cid" class="fv-input fv-mono" style="max-width:360px;" placeholder="Google OAuth Web Client ID (for @gmail.com GIS login)">' +
+              '<button type="button" class="fv-btn fv-btn-secondary fv-btn-sm" id="sec-save-cid-btn">Save OAuth Client ID</button>' +
+            '</div>' +
+          '</div>' +
+        '</details></div>';
+    }
+
+    // Audit Log
+    html +=
+      '<div class="fv-panel">' +
+        '<h2 style="font-size:18px; margin-bottom:12px;">Audit Log (Sanitized)</h2>' +
+        '<div class="fv-table-wrap"><table class="fv-table"><thead><tr><th>Timestamp</th><th>Event</th><th>Actor</th><th>Summary</th><th>Status</th></tr></thead><tbody>';
+    for (var l = 0; l < state.recentActivity.length; l++) {
+      var log = state.recentActivity[l];
+      html += '<tr>' +
+        '<td class="fv-mono" style="font-size:11.5px;">' + escapeHtml(log.timestamp.replace('T', ' ').slice(0, 19)) + '</td>' +
+        '<td><strong>' + escapeHtml(log.eventType) + '</strong></td>' +
+        '<td>' + escapeHtml(log.actorEmail) + '</td>' +
+        '<td>' + escapeHtml(log.summary) + '</td>' +
+        '<td><span class="fv-badge ' + (log.status === 'SUCCESS' ? 'fv-badge-emerald' : 'fv-badge-danger') + '">' + escapeHtml(log.status) + '</span></td>' +
+      '</tr>';
+    }
+    html += '</tbody></table></div></div>';
+
+    root.innerHTML = html;
+
+    el('sec-timeout').addEventListener('change', function (e) {
+      state.idleTimeoutSec = parseInt(e.target.value, 10) || 300;
+      startIdleTimer();
+      showToast('Session auto-lock updated.');
+    });
+    el('sec-lock-now-btn').addEventListener('click', function () { lockVault(); });
+    el('sec-logout-btn').addEventListener('click', secureLogout);
+    el('sec-change-pass-btn').addEventListener('click', openChangePassphraseModal);
+
+    if (isOwner && state.ownerExtras) {
+      el('bkp-run-btn').addEventListener('click', async function () {
+        try {
+          showToast('Creating & SHA-256 verifying encrypted backup...');
+          await gasCall('apiRunBackup', {});
+          showToast('Backup created and verified.');
+          await refreshBootstrapData();
+        } catch (err) { showToast(err.message, true); }
+      });
+
+      el('bkp-export-btn').addEventListener('click', async function () {
+        try {
+          showToast('Exporting and sealing full zero-knowledge backup...');
+          var pkg = await gasCall('apiExportBackupPackage', {});
+          var sealed = await FamilyVaultCrypto.sealBackupPackageForOwner(state.currentUser.publicKeyJwk, pkg);
+          var blob = new Blob([sealed], { type: 'application/json' });
+          var url = URL.createObjectURL(blob);
+          var a = document.createElement('a');
+          a.href = url;
+          a.download = 'FamilyVault_ClientSealed_' + pkg.backupId + '.fvbackup';
+          a.click();
+          setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+          showToast('Client-sealed backup downloaded.');
+        } catch (err) { showToast(err.message, true); }
+      });
+
+      el('bkp-config-form').addEventListener('submit', async function (e) {
+        e.preventDefault();
+        try {
+          await gasCall('apiConfigureBackupSettings', {
+            schedule: el('bkp-sched').value,
+            secondaryBackupFolderId: el('bkp-sec-folder').value.trim()
+          });
+          showToast('Automated backup schedule saved.');
+          await refreshBootstrapData();
+        } catch (err) { showToast(err.message, true); }
+      });
+
+      root.querySelectorAll('[data-verify-bkp]').forEach(function (b) {
+        b.addEventListener('click', async function () {
+          try {
+            var res = await gasCall('apiVerifyBackup', { backupId: b.getAttribute('data-verify-bkp') });
+            showToast(res.valid ? ('Verified ' + res.verifiedFiles + ' encrypted blobs.') : ('Verification failed: ' + res.reason), !res.valid);
+            await refreshBootstrapData();
+          } catch (err) { showToast(err.message, true); }
+        });
+      });
+
+      root.querySelectorAll('[data-test-bkp]').forEach(function (b) {
+        b.addEventListener('click', async function () {
+          try {
+            var res = await gasCall('apiTestRestoreBackup', { backupId: b.getAttribute('data-test-bkp') });
+            showToast('Restore test PASSED: ' + res.summary.archivedBlobsVerified + ' blobs verified (live missing: ' + res.summary.liveMissing + ').');
+            await refreshBootstrapData();
+          } catch (err) { showToast(err.message, true); }
+        });
+      });
+
+      root.querySelectorAll('[data-restore-bkp]').forEach(function (b) {
+        b.addEventListener('click', async function () {
+          if (!confirm('Restore missing/damaged encrypted files and metadata from this verified backup?')) return;
+          try {
+            var res = await gasCall('apiRestoreBackup', { backupId: b.getAttribute('data-restore-bkp') });
+            showToast('Restore complete: restored ' + res.restoredBlobs + ' encrypted blob(s).');
+            await refreshBootstrapData();
+          } catch (err) { showToast(err.message, true); }
+        });
+      });
+
+      var cidBtn = el('sec-save-cid-btn');
+      if (cidBtn) {
+        cidBtn.addEventListener('click', async function () {
+          try {
+            await gasCall('apiConfigureOAuthClientId', { clientId: el('sec-oauth-cid').value.trim() });
+            showToast('Google OAuth Client ID updated.');
+          } catch (err) { showToast(err.message, true); }
+        });
+      }
+    }
+  }
+
+  function openChangePassphraseModal() {
+    var html =
+      '<form id="chg-pass-form" class="fv-form-grid">' +
+        '<div class="fv-field"><label class="fv-label" for="cp-old">Current Vault Passphrase</label><input id="cp-old" type="password" class="fv-input" required></div>' +
+        '<div class="fv-field"><label class="fv-label" for="cp-new1">New Vault Passphrase (min 10 chars)</label><input id="cp-new1" type="password" class="fv-input" minlength="10" required></div>' +
+        '<div class="fv-field"><label class="fv-label" for="cp-new2">Confirm New Passphrase</label><input id="cp-new2" type="password" class="fv-input" minlength="10" required></div>' +
+        '<button type="submit" class="fv-btn fv-btn-primary" id="cp-save-btn">Re-wrap Private Key &amp; Save</button>' +
+      '</form>';
+
+    openModal('Change Vault Passphrase', html, function (body) {
+      body.querySelector('#chg-pass-form').addEventListener('submit', async function (e) {
+        e.preventDefault();
+        var oldP = body.querySelector('#cp-old').value;
+        var p1 = body.querySelector('#cp-new1').value;
+        var p2 = body.querySelector('#cp-new2').value;
+        if (p1 !== p2) { showToast('New passphrases do not match.', true); return; }
+        var btn = body.querySelector('#cp-save-btn');
+        btn.disabled = true;
+        try {
+          var newWrapped = await FamilyVaultCrypto.changePassphrase(oldP, p1, state.currentUser.wrappedPrivateKey);
+          var res = await gasCall('apiUpdateUserKeys', { mode: 'CHANGE', wrappedPrivateKey: newWrapped });
+          state.currentUser.wrappedPrivateKey = res.wrappedPrivateKey;
+          state.currentUser.keyVersion = res.keyVersion;
+          showToast('Vault passphrase updated cleanly (private key re-wrapped with fresh PBKDF2 salt).');
+          closeModal();
+          renderSecurity();
+        } catch (err) {
+          showToast(err.message, true);
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
+  // Global Event Listeners & Boot
+  function initShellListeners() {
+    document.querySelectorAll('[data-nav]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        setActiveView(btn.getAttribute('data-nav'));
+      });
+    });
+    document.querySelectorAll('[data-action="lock-vault"]').forEach(function (btn) {
+      btn.addEventListener('click', function () { lockVault(); });
+    });
+    document.querySelectorAll('[data-action="secure-logout"]').forEach(function (btn) {
+      btn.addEventListener('click', secureLogout);
+    });
+    el('fv-modal-close').addEventListener('click', closeModal);
+    el('fv-modal-host').addEventListener('click', function (e) {
+      if (e.target === el('fv-modal-host')) closeModal();
+    });
+    ['click', 'keydown', 'touchstart'].forEach(function (evt) {
+      document.addEventListener(evt, resetIdleActivity, { passive: true });
+    });
+  }
+
+  document.addEventListener('DOMContentLoaded', function () {
+    var bootCfg = el('fv-boot-config');
+    state.bootInviteToken = bootCfg ? (bootCfg.getAttribute('data-invite-token') || '') : '';
+    initShellListeners();
+    bootstrapApp();
+  });
+})();
+</script>
