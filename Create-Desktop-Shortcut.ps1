@@ -1,5 +1,7 @@
 param(
-    [string]$WebAppUrl = ""
+    [string]$WebAppUrl = "",
+    [string]$ChromeProfile = "",
+    [string]$OwnerEmail = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,6 +16,24 @@ if ($WebAppUrl -notmatch '^https://script\.google\.com/macros/(s|u/\d+/s)/[A-Za-
     exit 1
 }
 
+if (-not $ChromeProfile -and $OwnerEmail) {
+    $localStatePath = Join-Path $env:LOCALAPPDATA "Google\Chrome\User Data\Local State"
+    if (Test-Path $localStatePath) {
+        try {
+            $localState = Get-Content -Raw -Path $localStatePath | ConvertFrom-Json
+            $profiles = $localState.profile.info_cache
+            foreach ($prop in $profiles.PSObject.Properties) {
+                if ($prop.Value.user_name -eq $OwnerEmail.Trim()) {
+                    $ChromeProfile = $prop.Name
+                    break
+                }
+            }
+        } catch {
+            # Ignore if Chrome Local State cannot be parsed
+        }
+    }
+}
+
 $desktopPath = [Environment]::GetFolderPath("Desktop")
 $shortcutPath = Join-Path $desktopPath "Family Vault.lnk"
 
@@ -25,7 +45,12 @@ $chromePath = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
 
 if (Test-Path $chromePath) {
     $shortcut.TargetPath = $chromePath
-    $shortcut.Arguments = "--app=`"$WebAppUrl`""
+    $argParts = @()
+    if ($ChromeProfile) {
+        $argParts += "--profile-directory=`"$ChromeProfile`""
+    }
+    $argParts += "--app=`"$WebAppUrl`""
+    $shortcut.Arguments = ($argParts -join " ")
     $shortcut.IconLocation = "$chromePath,0"
 } elseif (Test-Path $edgePath) {
     $shortcut.TargetPath = $edgePath
@@ -41,3 +66,6 @@ if (Test-Path $chromePath) {
 $shortcut.Description = "Family Vault - Secure Family Digital Document Wallet"
 $shortcut.Save()
 Write-Host "Created Family Vault desktop app shortcut at: $shortcutPath"
+if ($ChromeProfile) {
+    Write-Host "Pinned to Chrome profile: $ChromeProfile"
+}

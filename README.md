@@ -95,7 +95,7 @@ To authenticate `@gmail.com` family members securely:
    - **Who has access**: `Anyone with Google account` (`ANYONE`) or `Anyone within [Workspace]` (`DOMAIN`).
 5. Authorize the requested scopes as the Owner.
 6. Open the Web App `/exec` URL in your browser and complete the **Initialize Family Vault** wizard (creates Drive folders, Sheets database, RSA-OAEP-4096 keys, and displays your one-time **Recovery Key**).
-7. **Windows Desktop App Shortcut (Optional)**: Run `.\Create-Desktop-Shortcut.ps1 -WebAppUrl "<YOUR_EXEC_URL>"` in PowerShell to create a standalone **Family Vault** window shortcut on your Windows Desktop.
+7. **Windows Desktop App Shortcut (Optional)**: Run `.\Create-Desktop-Shortcut.ps1 -WebAppUrl "<YOUR_EXEC_URL>" -OwnerEmail "<YOUR_GOOGLE_EMAIL>"` in PowerShell to create a standalone **Family Vault** window shortcut on your Windows Desktop pinned to the matching Chrome profile (prevents Google's multi-account *"Sorry, unable to open the file at present"* Drive error).
 
 ### Via `clasp` CLI
 ```powershell
